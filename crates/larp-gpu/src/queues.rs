@@ -353,8 +353,9 @@ pub(crate) fn met_at(early: bool) {
 /// queue the waits it was told for the other, the groups submissions were
 /// sent in beyond one each ([`marked`]), held parts sent as host
 /// submissions of their own whose next part stood only at waits met
-/// already (`crate::queue`), and title host lists sent that hold no work
-/// (`crate::host::HostList::untouched`).
+/// already (`crate::queue`), title host lists sent that hold no work
+/// (`crate::host::HostList::untouched`), and title host lists left out of
+/// their submission (`LARP_OPT_SKIP_UNTOUCHED_LISTS`).
 pub(crate) const STALL_BARRIER_CALLS: usize = 0;
 pub(crate) const STALL_FULL_BARRIERS: usize = 1;
 pub(crate) const STALL_EXECUTES: usize = 2;
@@ -362,7 +363,8 @@ const STALL_WAITS: usize = 3;
 const STALL_GROUPS: usize = 5;
 pub(crate) const STALL_PARTS_APART: usize = 6;
 pub(crate) const STALL_UNTOUCHED: usize = 7;
-static STALLS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) const STALL_LEFT_OUT: usize = 8;
+static STALLS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 /// One more of the [`STALLS`] place `what` (a `STALL_` place), if counted.
 #[inline]
@@ -381,7 +383,7 @@ pub(crate) fn stalls_report(frames: f64) {
          (the title's and the layer's waits), {:.1} of them with a full barrier (ALL>ALL); {:.1} ExecuteCommandLists \
          of the title's submissions, {:.1} of them groups beyond one per submission (a list ending at a value write \
          another queue may wait for{}); waits for the other host queue: graphics {:.1}, compute {:.1}; {:.1} held \
-         parts sent apart whose next part stood only at waits met already; {:.1} title host lists sent holding no work",
+         parts sent apart whose next part stood only at waits met already; {:.1} title host lists sent holding no work, {:.1} left out",
         s[STALL_BARRIER_CALLS],
         s[STALL_FULL_BARRIERS],
         s[STALL_EXECUTES],
@@ -391,6 +393,7 @@ pub(crate) fn stalls_report(frames: f64) {
         s[STALL_WAITS + COMPUTE],
         s[STALL_PARTS_APART],
         s[STALL_UNTOUCHED],
+        s[STALL_LEFT_OUT],
     );
 }
 
