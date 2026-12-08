@@ -394,14 +394,15 @@ fn drain_held(all: bool) {
                         // waits that are met already, so the two could have
                         // been one host submission (one wait for the card,
                         // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
+                        if cfg!(feature = "diagnostics") || crate::cardzones::times() {
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
                                 && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
+                                #[cfg(feature = "diagnostics")]
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                crate::queues::stall(crate::queues::STALL_PARTS_APART);
                             }
                         }
                         if crate::host::late()

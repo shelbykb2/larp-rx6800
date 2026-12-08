@@ -329,6 +329,7 @@ pub(crate) fn write(what: usize) {
 /// A submission to host queue `queue` was sent in one more group
 /// (diagnostics).
 pub(crate) fn marked(queue: usize) {
+    stall(STALL_GROUPS);
     #[cfg(feature = "diagnostics")]
     WRITES[8 + queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
@@ -348,13 +349,20 @@ pub(crate) fn met_at(early: bool) {
 /// summed (`crate::cardzones::times`): host `Barrier` and `ResourceBarrier`
 /// calls the title's barriers and the layer's waits make, of them those
 /// with a global barrier ALL / COMMON to ALL / COMMON, the
-/// `ExecuteCommandLists` calls of the title's submissions, and per host
-/// queue the waits it was told for the other.
+/// `ExecuteCommandLists` calls of the title's submissions, per host
+/// queue the waits it was told for the other, the groups submissions were
+/// sent in beyond one each ([`marked`]), held parts sent as host
+/// submissions of their own whose next part stood only at waits met
+/// already (`crate::queue`), and title host lists sent that hold no work
+/// (`crate::host::HostList::untouched`).
 pub(crate) const STALL_BARRIER_CALLS: usize = 0;
 pub(crate) const STALL_FULL_BARRIERS: usize = 1;
 pub(crate) const STALL_EXECUTES: usize = 2;
 const STALL_WAITS: usize = 3;
-static STALLS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const STALL_GROUPS: usize = 5;
+pub(crate) const STALL_PARTS_APART: usize = 6;
+pub(crate) const STALL_UNTOUCHED: usize = 7;
+static STALLS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// One more of the [`STALLS`] place `what` (a `STALL_` place), if counted.
 #[inline]
@@ -371,12 +379,17 @@ pub(crate) fn stalls_report(frames: f64) {
     tracing::info!(
         "barriers and submissions (LARP_CARD_TIMES), per frame over {frames:.0} frames: {:.1} host barrier calls \
          (the title's and the layer's waits), {:.1} of them with a full barrier (ALL>ALL); {:.1} ExecuteCommandLists \
-         of the title's submissions; waits for the other host queue: graphics {:.1}, compute {:.1}",
+         of the title's submissions, {:.1} of them groups beyond one per submission (a list ending at a value write \
+         another queue may wait for); waits for the other host queue: graphics {:.1}, compute {:.1}; {:.1} held \
+         parts sent apart whose next part stood only at waits met already; {:.1} title host lists sent holding no work",
         s[STALL_BARRIER_CALLS],
         s[STALL_FULL_BARRIERS],
         s[STALL_EXECUTES],
+        s[STALL_GROUPS],
         s[STALL_WAITS + GRAPHICS],
         s[STALL_WAITS + COMPUTE],
+        s[STALL_PARTS_APART],
+        s[STALL_UNTOUCHED],
     );
 }
 

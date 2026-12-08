@@ -9710,6 +9710,9 @@ impl Host {
                 if list.untouched() {
                     crate::allocators::sent_untouched();
                 }
+                if crate::cardzones::times() && list.untouched() {
+                    crate::queues::stall(crate::queues::STALL_UNTOUCHED);
+                }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
