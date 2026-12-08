@@ -1155,17 +1155,64 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(list, &[Transition { resource, subresource, before, after }]);
+}
+
+/// A legacy transition of the title's: [`title_transition`]'s arguments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// The transitions of one title `ResourceBarrier` call, in its order, each
+/// as [`title_transition`] records it, in as few `Barrier` calls as
+/// [`distinct_runs`] cuts them into: a legacy call's transitions take
+/// effect together as one enhanced call's do, and each extra `Barrier`
+/// call of syncs ALL > ALL is one more drain of the card.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    let mut records: Vec<TextureRecord> = Vec::with_capacity(transitions.len().min(MOST_RECORDS as usize));
+    for run in distinct_runs(transitions.iter().map(|t| t.resource), MOST_RECORDS as usize) {
+        records.clear();
+        records.extend(transitions[run].iter().map(|t| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(t.before), state_layout(t.after)],
+            resource: t.resource,
+            sub: [t.subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        }));
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
+}
+
+/// `resources` cut into consecutive runs of at most `most`, none naming a
+/// resource twice: within one `Barrier` call no subresource may be named
+/// twice, and the twins of a depth texture are copied once a call
+/// ([`Read::twins`]), so a texture named again starts a new call, keeping
+/// the title's order between the two.
+fn distinct_runs(resources: impl Iterator<Item = usize>, most: usize) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    let mut named: Vec<usize> = Vec::new();
+    let mut end = 0;
+    for resource in resources {
+        if named.len() == most || named.contains(&resource) {
+            runs.push(start..end);
+            start = end;
+            named.clear();
+        }
+        named.push(resource);
+        end += 1;
+    }
+    if end > start {
+        runs.push(start..end);
+    }
+    runs
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1777,5 +1824,19 @@ mod tests {
         let mut none: Vec<Global> = Vec::new();
         dedup_in_order(&mut none);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn legacy_transitions_cut_where_a_resource_repeats() {
+        let runs = |r: &[usize], most: usize| distinct_runs(r.iter().copied(), most);
+        assert_eq!(runs(&[], 1024), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(runs(&[7], 1024), vec![0..1]);
+        assert_eq!(runs(&[1, 2, 3], 1024), vec![0..3]);
+        assert_eq!(runs(&[1, 2, 1, 3], 1024), vec![0..2, 2..4]);
+        assert_eq!(runs(&[1, 1, 1], 1024), vec![0..1, 1..2, 2..3]);
+        assert_eq!(runs(&[1, 2, 3, 4, 5], 2), vec![0..2, 2..4, 4..5]);
+        let many: Vec<usize> = (0..2500).collect();
+        let cut = runs(&many, MOST_RECORDS as usize);
+        assert_eq!(cut, vec![0..1024, 1024..2048, 2048..2500]);
     }
 }
