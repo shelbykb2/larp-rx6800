@@ -32,7 +32,7 @@
 //! no legacy `ResourceBarrier` (the specification allows the two on one
 //! texture only through the common state): a legacy transition of the
 //! title's is recorded as the texture barrier it stands for
-//! ([`title_transition`]), its other legacy barriers of a texture name no
+//! ([`title_transitions`]), its other legacy barriers of a texture name no
 //! resource (`crate::list` `host_barrier`). The layer's own textures (a
 //! depth texture's twins, an object at a loaded handle,
 //! `crate::resource::HostTexture::rest`) keep legacy states, and an entry
@@ -1150,15 +1150,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
 /// `resource` from state `before` to `after`, of one subresource or all
-/// (`u32::MAX`): the texture barrier between the layouts the specification
-/// gives the two states, with every access either holds, recorded as a
-/// title entry is ([`title_groups`]). A title texture is driven by
-/// enhanced barriers alone.
-pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    title_transitions(list, &[Transition { resource, subresource, before, after }]);
-}
-
-/// A legacy transition of the title's: [`title_transition`]'s arguments.
+/// (`u32::MAX`): recorded by [`title_transitions`] as the texture barrier
+/// between the layouts the specification gives the two states, with every
+/// access either holds, as a title entry is ([`title_groups`]). A title
+/// texture is driven by enhanced barriers alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Transition {
     pub(crate) resource: usize,
@@ -1167,14 +1162,21 @@ pub(crate) struct Transition {
     pub(crate) after: u32,
 }
 
-/// The transitions of one title `ResourceBarrier` call, in its order, each
-/// as [`title_transition`] records it, in as few `Barrier` calls as
+/// Transitions of the title's ([`Transition`]) recorded together, in their
+/// order (one title `ResourceBarrier` call's, or those the layer makes
+/// around an upscaler dispatch), in as few `Barrier` calls as
 /// [`distinct_runs`] cuts them into: a legacy call's transitions take
 /// effect together as one enhanced call's do, and each extra `Barrier`
 /// call of syncs ALL > ALL is one more drain of the card.
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     let mut records: Vec<TextureRecord> = Vec::with_capacity(transitions.len().min(MOST_RECORDS as usize));
-    for run in distinct_runs(transitions.iter().map(|t| t.resource), MOST_RECORDS as usize) {
+    // Keyed by the host texture: two title textures may share one.
+    let host_texture = |resource: usize| {
+        use windows::core::Interface;
+        crate::resource::host_side(resource as crate::object::This)
+            .map_or(resource, |(copy, _)| copy.texture.as_raw() as usize)
+    };
+    for run in distinct_runs(transitions.iter().map(|t| host_texture(t.resource)), MOST_RECORDS as usize) {
         records.clear();
         records.extend(transitions[run].iter().map(|t| TextureRecord {
             sync: [SYNC_ALL, SYNC_ALL],
@@ -1190,9 +1192,9 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     }
 }
 
-/// `resources` cut into consecutive runs of at most `most`, none naming a
-/// resource twice: within one `Barrier` call no subresource may be named
-/// twice, and the twins of a depth texture are copied once a call
+/// `resources` (host textures) cut into consecutive runs of at most
+/// `most`, none naming a resource twice: within one `Barrier` call no
+/// subresource may be named twice, and the twins of a depth texture are copied once a call
 /// ([`Read::twins`]), so a texture named again starts a new call, keeping
 /// the title's order between the two.
 fn distinct_runs(resources: impl Iterator<Item = usize>, most: usize) -> Vec<std::ops::Range<usize>> {
