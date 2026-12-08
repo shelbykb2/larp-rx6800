@@ -1592,6 +1592,19 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
+/// Whether `text` is what [`State::program_text`] says for `kind` and a
+/// pipeline named `name` (`None`: no host pipeline).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn program_text_is(text: &str, kind: &str, name: Option<&str>) -> bool {
+    match name {
+        None => text == kind,
+        Some(name) => text
+            .strip_prefix(kind)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(|rest| rest == name),
+    }
+}
+
 /// Counts every recording thread adds to at each draw or dispatch, each
 /// thread on a line of memory of its own (one shared line went from core
 /// to core at every draw), summed when read.
@@ -4072,7 +4085,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("dispatch"));
+        self.note_program(list, "dispatch");
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
@@ -4532,6 +4545,26 @@ impl State {
         }
     }
 
+    /// Notes [`State::program_text`] on `list` (`HostList::note_program`),
+    /// encoded once while this thread's draws run one pipeline.
+    #[cfg(not(feature = "diagnostics"))]
+    fn note_program(&self, list: &HostList, kind: &str) {
+        thread_local! {
+            static LAST: std::cell::RefCell<(String, Vec<u16>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
+        }
+        list.note_program(|mark| {
+            LAST.with_borrow_mut(|(text, wide)| {
+                let name = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.as_str());
+                if !program_text_is(text, kind, name) {
+                    *text = self.program_text(kind);
+                    wide.clear();
+                    wide.extend(text.encode_utf16().chain([0]));
+                }
+                mark(text, wide);
+            });
+        });
+    }
+
     /// What a draw or dispatch runs, for the device-removed report
     /// (diagnostics): the pipeline, then per stage the user data it gets
     /// (with the view at that heap index, if one is), the host addresses
@@ -4902,7 +4935,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
+                    self.note_program(list, "mesh");
                     #[cfg(feature = "diagnostics")]
                     self.draw_bytes(list, None);
                     #[cfg(feature = "diagnostics")]
@@ -6273,7 +6306,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("draw"));
+            self.note_program(list, "draw");
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -6446,7 +6479,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
-            list.note_program(|| self.program_text("indexed"));
+            self.note_program(list, "indexed");
             #[cfg(feature = "diagnostics")]
             self.draw_bytes(list, None);
             #[cfg(feature = "diagnostics")]
@@ -6647,7 +6680,7 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        self.note_program(list, "indirect");
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
@@ -7366,6 +7399,20 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod program_text_tests {
+    #[test]
+    fn a_kept_marker_text_matches_only_its_kind_and_pipeline() {
+        assert!(super::program_text_is("draw ps_1", "draw", Some("ps_1")));
+        assert!(!super::program_text_is("draw ps_1", "draw", Some("ps_12")));
+        assert!(!super::program_text_is("draw ps_1", "indexed", Some("ps_1")));
+        assert!(!super::program_text_is("drawps_1", "draw", Some("ps_1")));
+        assert!(!super::program_text_is("draw ps_1", "draw", None));
+        assert!(super::program_text_is("draw", "draw", None));
+        assert!(!super::program_text_is("", "draw", None));
     }
 }
 

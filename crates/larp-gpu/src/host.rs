@@ -10977,18 +10977,27 @@ impl HostList {
     /// notes the whole command in a diagnostics build. Called where that
     /// is, so the report reads the two alike; with nothing else noted, a
     /// command of the layer's own has no marker before it.
+    /// `what` is handed a setter of the text and of the same text in
+    /// UTF-16 with a closing nul, which the caller may keep from one draw
+    /// to the next.
     #[cfg(not(feature = "diagnostics"))]
-    pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
+    pub(crate) fn note_program(&self, what: impl FnOnce(&dyn Fn(&str, &[u16]))) {
         if dred_on() {
-            self.marker(what(), None);
+            what(&|text, wide| self.marker_wide(text.to_owned(), wide, None));
         }
     }
 
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
         let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+        self.marker_wide(what, &text, range);
+    }
+
+    /// [`HostList::marker`] with `text`, `what` in UTF-16 with a closing nul.
+    fn marker_wide(&self, what: String, text: &[u16], range: Option<(u64, u64)>) {
         const UNICODE: u32 = 0;
         // SAFETY: an open list; the marker is copied when recorded.
         unsafe {
