@@ -5390,7 +5390,12 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put_again(list, heap_key, host, words)?;
+            // Where the tables' lists are: own lists put earlier elsewhere
+            // would have them all copied again (below).
+            let mut tables = starts.iter().filter(|p| matches!(p.source, Source::Table(_))).map(|p| p.chunk);
+            let first = tables.next();
+            let with = if tables.all(|c| Some(c) == first) { first } else { Some(0) };
+            let (chunk, offset) = self.put_again(list, heap_key, host, words, with)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5892,25 +5897,29 @@ impl State {
     }
 
     /// [`State::put`] of a stage's own lists, or where the same words were
-    /// put lately in this recording of `list`: scratch memory is written
-    /// once and only ever read until the list's reset (a new id), and the
-    /// chunk's view stands while `list_views` has it.
+    /// put lately in this recording of `list`, if that is in chunk `with`
+    /// (`None`: any): scratch memory is written once and only ever read
+    /// until the list's reset (a new id), and the chunk's view stands while
+    /// `list_views` has it.
     fn put_again(
         &mut self,
         list: &HostList,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
+        with: Option<usize>,
     ) -> Option<(usize, u64)> {
         const KEPT: usize = 8;
         let id = list.id();
-        if let Some(p) = self.own_put.iter().find(|p| p.list == id && p.heap_key == heap_key && p.words == words)
+        let same = |p: &OwnPut| p.list == id && p.heap_key == heap_key && p.words == words;
+        if let Some(p) = self.own_put.iter().find(|p| same(p))
+            && with.is_none_or(|c| c == p.chunk)
             && self.list_views.contains_key(&(heap_key, p.chunk))
         {
             return Some((p.chunk, p.offset));
         }
         let (chunk, offset) = self.put(list, heap_key, host, words)?;
-        self.own_put.retain(|p| p.list == id);
+        self.own_put.retain(|p| p.list == id && !same(p));
         let mut put = if self.own_put.len() >= KEPT { self.own_put.remove(0) } else { OwnPut::default() };
         put.words.clear();
         put.words.extend_from_slice(words);
