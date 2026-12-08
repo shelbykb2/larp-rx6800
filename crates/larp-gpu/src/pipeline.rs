@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Whether it is a program of the structure builder ([`of_builder`]),
+    /// found once: it takes unpacking the container's console programs.
+    builder: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                builder: OnceLock::new(),
             })
         })
         .clone()
@@ -380,6 +384,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        builder: OnceLock::new(),
     }))
 }
 
@@ -450,12 +455,14 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    *shader.builder.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| larp_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
