@@ -51,7 +51,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -203,9 +203,11 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement cuts its upload
+/// memory and queues its copy under it, so the copies are queued in the
+/// order the announcements came, whatever threads announce. The bytes are
+/// taken into that memory after the lock is let go ([`Flights`]); a send
+/// waits for every copy it takes to have its bytes.
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -215,6 +217,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// The number the next copy whose bytes are taken outside the lock is
+    /// given ([`Flights`]); from 1.
+    next_flight: u64,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,6 +240,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    next_flight: 1,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -310,8 +316,9 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, a piece cut
+    // for this one copy and written only by the thread that cut it, before
+    // the copy is sent (`Flights`).
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -345,6 +352,157 @@ impl Feed {
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Whether announcements take their bytes under the lock
+    /// ([`Feed::queue`]): with the check, whose model is written in the
+    /// order of the queue.
+    fn takes_in_lock(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        return self.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        false
+    }
+
+    /// Upload memory cut for title bytes `[from, to)` of the heap and their
+    /// copy queued, in this section of the feed's lock, with the bytes not
+    /// yet taken: the caller takes them ([`Taking::take`]) with the lock let
+    /// go. `made` as for [`Feed::queue`]. `Err(None)`: no flight is free
+    /// ([`Flights`]); `Err(Some)`: the range needs upload memory not yet
+    /// made. Either way nothing was queued.
+    fn reserve(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Taking, Option<Want>> {
+        let number = self.next_flight;
+        let slot = FLIGHTS.reserve(number, from, to).ok_or(None)?;
+        let len = (to - from) as u64;
+        let Piece { buffer, offset, data, arena } = match self.staging.cut_from(len, made) {
+            Ok(piece) => piece,
+            Err(want) => {
+                FLIGHTS.land(slot);
+                return Err(Some(want));
+            }
+        };
+        self.next_flight += 1;
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        QUEUED.store(true, Ordering::Release);
+        Ok(Taking { from, to, data, slot, number })
+    }
+}
+
+/// A copy queued whose bytes are still to be taken, outside the feed's lock
+/// ([`Feed::reserve`]).
+#[derive(Clone, Copy)]
+struct Taking {
+    from: usize,
+    to: usize,
+    data: *mut u8,
+    slot: usize,
+    number: u64,
+}
+
+impl Taking {
+    /// The bytes into the copy's upload memory, once no copy queued before
+    /// it of any of the same bytes is still taking them, so a later copy of
+    /// the same bytes holds later bytes; then the copy is ready to be sent.
+    fn take(self) {
+        FLIGHTS.wait_before(self.number, self.from, self.to);
+        take(self.from, self.data, self.to - self.from);
+        FLIGHTS.land(self.slot);
+    }
+}
+
+/// How many copies may be taking their bytes at once.
+const FLIGHT_SLOTS: usize = 64;
+
+/// The copies queued whose bytes are being taken with the feed's lock let
+/// go: each holds a slot from its reservation ([`Flights::reserve`], under
+/// the lock, which numbers the copies in the order of the queue) until its
+/// bytes are in ([`Flights::land`]). Before it takes its bytes a copy waits
+/// for those numbered before it that overlap it ([`Flights::wait_before`]);
+/// a send waits for every copy numbered up to the last it took
+/// ([`Flights::wait_upto`]). Nobody waits with the feed's lock held, so a
+/// copy that waits waits only for copies numbered before it, which do not
+/// wait for it.
+struct Flights {
+    /// Each slot's copy's number (0: free); written last at a reservation,
+    /// so a reader that finds the same number before and after reading the
+    /// range read that copy's range.
+    number: [AtomicU64; FLIGHT_SLOTS],
+    from: [AtomicUsize; FLIGHT_SLOTS],
+    to: [AtomicUsize; FLIGHT_SLOTS],
+}
+
+static FLIGHTS: Flights = Flights::new();
+
+impl Flights {
+    const fn new() -> Flights {
+        Flights {
+            number: [const { AtomicU64::new(0) }; FLIGHT_SLOTS],
+            from: [const { AtomicUsize::new(0) }; FLIGHT_SLOTS],
+            to: [const { AtomicUsize::new(0) }; FLIGHT_SLOTS],
+        }
+    }
+
+    /// A free slot for copy `number` of `[from, to)`, if there is one. Under
+    /// the feed's lock, with numbers that only grow.
+    fn reserve(&self, number: u64, from: usize, to: usize) -> Option<usize> {
+        let slot = self.number.iter().position(|n| n.load(Ordering::Acquire) == 0)?;
+        // Release: a reader whose loads of the range find these finds the
+        // slot's number moved on from the copy it saw before.
+        self.from[slot].store(from, Ordering::Release);
+        self.to[slot].store(to, Ordering::Release);
+        self.number[slot].store(number, Ordering::Release);
+        Some(slot)
+    }
+
+    /// Slot `slot`'s copy has its bytes, or was not queued.
+    fn land(&self, slot: usize) {
+        self.number[slot].store(0, Ordering::Release);
+    }
+
+    /// Waits until no copy numbered before `number` that overlaps
+    /// `[from, to)` is still taking its bytes.
+    fn wait_before(&self, number: u64, from: usize, to: usize) {
+        for slot in 0..FLIGHT_SLOTS {
+            let mut spins = 0u32;
+            loop {
+                let n = self.number[slot].load(Ordering::Acquire);
+                if n == 0 || n >= number {
+                    break;
+                }
+                let (a, b) = (self.from[slot].load(Ordering::Relaxed), self.to[slot].load(Ordering::Relaxed));
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.number[slot].load(Ordering::Relaxed) != n || b <= from || a >= to {
+                    break;
+                }
+                pause(&mut spins);
+            }
+        }
+    }
+
+    /// Waits until every copy numbered up to `last` has its bytes.
+    fn wait_upto(&self, last: u64) {
+        for slot in &self.number {
+            let mut spins = 0u32;
+            while matches!(slot.load(Ordering::Acquire), n if n != 0 && n <= last) {
+                pause(&mut spins);
+            }
+        }
+    }
+
+    /// Whether any slot is free.
+    fn any_free(&self) -> bool {
+        self.number.iter().any(|n| n.load(Ordering::Acquire) == 0)
+    }
+}
+
+/// A short wait for another thread's copy of a few kilobytes: spins first,
+/// then gives the core away.
+fn pause(spins: &mut u32) {
+    if *spins < 256 {
+        *spins += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
     }
 }
 
@@ -451,7 +609,20 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
+/// The first piece of `[at, to)` outside the ranges in `skip` (sorted and
+/// apart), if any: [`outside`] one piece at a time, with nothing allocated.
+fn next_outside(at: usize, to: usize, skip: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let i = skip.partition_point(|&(_, b)| b <= at);
+    let (at, next) = match skip.get(i) {
+        Some(&(a, b)) if a <= at => (b, skip.get(i + 1).map(|r| r.0)),
+        other => (at, other.map(|r| r.0)),
+    };
+    let end = next.map_or(to, |n| n.min(to));
+    (at < end).then_some((at, end))
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+#[cfg(any(feature = "diagnostics", test))]
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = from;
@@ -467,6 +638,26 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     out
 }
 
+/// Copies one section of the feed's lock reserves at most ([`written`]):
+/// their bytes are taken once it is let go.
+const TAKINGS: usize = 8;
+
+/// Sections of the feed's lock per one that is timed ([`HELD_US`], scaled
+/// back up): the clock is read in one of them.
+const HELD_EVERY: u64 = 8;
+
+/// Whether the calling thread times this section of the feed's lock.
+fn timed() -> bool {
+    thread_local! {
+        static SECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    SECTIONS.with(|n| {
+        let sections = n.get().wrapping_add(1);
+        n.set(sections);
+        sections.is_multiple_of(HELD_EVERY)
+    })
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -478,9 +669,13 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. Each range's upload memory is cut
+/// and its copy queued in one section of the lock, and its bytes are taken
+/// once the lock is let go, after those of every copy queued before it of
+/// any of the same bytes ([`Flights`]), so a later copy of the same bytes
+/// holds later bytes; a send waits for the bytes of the copies it takes.
+/// With the check, the bytes are taken under the lock, in the order of the
+/// model ([`Feed::queue`]).
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -498,8 +693,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        let mut takings = [None::<Taking>; TAKINGS];
+        let mut taken = 0;
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = timed().then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -508,31 +705,40 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
-        // The range that wants upload memory, and where it begins.
-        let mut wanted: Option<(Want, usize)> = None;
+        // Where this section stopped short of `to`, with the upload memory
+        // wanted there (none: no more copies may take their bytes now).
+        let mut stopped: Option<(usize, Option<Want>)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            let in_lock = feed.takes_in_lock();
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
-                    }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
+            let mut piece = next_outside(from, to, &feed.cards_own);
+            while let Some((a, b)) = piece {
+                let queued = if in_lock {
+                    feed.queue(start, a, b, &mut made).map_err(Some)
+                } else if taken == TAKINGS {
+                    Err(None)
+                } else {
+                    feed.reserve(start, a, b, &mut made).map(|t| {
+                        takings[taken] = Some(t);
+                        taken += 1;
+                    })
+                };
+                if let Err(want) = queued {
+                    stopped = Some((a, want));
+                    break;
                 }
+                kept += b - a;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (b - a) as u64);
+                // With the check: the differing runs this covers are stated.
+                #[cfg(feature = "diagnostics")]
+                if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                    follow.stated(a, b, event, model, start);
+                }
+                piece = next_outside(b, to, &feed.cards_own);
             }
             // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+            let passed = stopped.as_ref().map_or(to, |s| s.0) - from;
             if kept < passed {
                 if !refused {
                     count(REFUSED, 1);
@@ -542,16 +748,39 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
-        // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
-        let Some((want, a)) = wanted else { return };
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64 * HELD_EVERY);
+        }
+        for taking in takings.into_iter().flatten() {
+            taking.take();
+        }
+        // Made for a range that came out otherwise: dropped unlocked. Kept
+        // where the section stopped for want of a flight, for the range
+        // there.
+        let Some((a, want)) = stopped else {
+            drop(made);
+            return;
+        };
+        match want {
+            Some(want) => {
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        return;
+                    }
+                }
             }
+            // Every flight was another thread's: one of them lands without
+            // this one (none of them waits for a copy not yet queued).
+            None if taken == 0 => {
+                let mut spins = 0;
+                while !FLIGHTS.any_free() {
+                    pause(&mut spins);
+                }
+            }
+            None => {}
         }
         at = a;
     }
@@ -1602,19 +1831,34 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+/// How many copies the last send took: the queue that takes the place of
+/// the one sent is made that long with no lock held, so announcements do
+/// not grow it under the lock.
+static LAST_SENT: AtomicUsize = AtomicUsize::new(0);
+
+/// The copies queued so far, taken by submission `number`, with the card
+/// buffer (none before it is made), once each has its bytes ([`Flights`]).
+fn take_queued(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let next = Vec::with_capacity(LAST_SENT.load(Ordering::Relaxed));
+    let (queued, buffer, last) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        let queued = std::mem::replace(&mut feed.queued, next);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), feed.next_flight - 1)
     };
+    LAST_SENT.store(queued.len(), Ordering::Relaxed);
+    FLIGHTS.wait_upto(last);
+    Some((queued, buffer))
+}
+
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = take_queued(number)?;
     if queued.is_empty() {
         return None;
     }
@@ -1629,16 +1873,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
+    let Some((queued, buffer)) = take_queued(number) else { return };
     if queued.is_empty() {
         return;
     }
@@ -1663,5 +1898,155 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FLIGHT_SLOTS, Flights, next_outside, outside, pause};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A small xorshift, so the cases are the same on every run.
+    fn rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    #[test]
+    fn next_outside_walks_the_same_pieces_as_outside() {
+        let mut next = rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..2000 {
+            let mut skip: Vec<(usize, usize)> = Vec::new();
+            let mut at = (next() % 64) as usize;
+            for _ in 0..(next() % 6) {
+                let a = at + 1 + (next() % 32) as usize;
+                let b = a + 1 + (next() % 32) as usize;
+                skip.push((a, b));
+                at = b;
+            }
+            let from = (next() % 256) as usize;
+            let to = from + (next() % 256) as usize;
+            let mut walked = Vec::new();
+            let mut piece = next_outside(from, to, &skip);
+            while let Some((a, b)) = piece {
+                walked.push((a, b));
+                piece = next_outside(b, to, &skip);
+            }
+            assert_eq!(walked, outside(from, to, &skip), "{from}..{to} without {skip:?}");
+        }
+    }
+
+    /// The feed as far as flights go, under one lock: the next copy's
+    /// number, and the queue (each copy's number, range and the cell its
+    /// bytes go to).
+    struct Feed {
+        next: u64,
+        queue: Vec<(u64, usize, usize, usize)>,
+    }
+
+    type Sent = Mutex<Vec<(u64, usize, usize, u64)>>;
+
+    static FLIGHTS: Flights = Flights::new();
+
+    fn drain(feed: &Mutex<Feed>, cells: &[AtomicU64], sent: &Sent) {
+        let (queue, last) = {
+            let mut feed = feed.lock().unwrap();
+            (std::mem::take(&mut feed.queue), feed.next - 1)
+        };
+        FLIGHTS.wait_upto(last);
+        let mut sent = sent.lock().unwrap();
+        for (number, from, to, cell) in queue {
+            let bytes = cells[cell].load(Ordering::Acquire);
+            assert_ne!(bytes, 0, "copy {number} was sent before its bytes were taken");
+            sent.push((number, from, to, bytes));
+        }
+    }
+
+    /// Threads announce overlapping ranges and take their bytes outside
+    /// the lock with random delays, while a drainer sends. Title memory is
+    /// a clock that only moves on: a copy's bytes are the clock when it
+    /// took them. A drain never finds a copy without its bytes, and of two
+    /// copies of overlapping bytes the later in the queue holds the later
+    /// clock.
+    #[test]
+    fn flights_drain_whole_and_overlaps_in_queue_order() {
+        const THREADS: usize = 6;
+        const ANNOUNCES: usize = 3000;
+        let clock = Arc::new(AtomicU64::new(1));
+        let cells: Arc<Vec<AtomicU64>> = Arc::new((0..THREADS * ANNOUNCES).map(|_| AtomicU64::new(0)).collect());
+        let feed = Arc::new(Mutex::new(Feed { next: 1, queue: Vec::new() }));
+        let sent: Arc<Sent> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicU64::new(0));
+
+        let drainer = {
+            let (feed, cells, sent, stop) = (feed.clone(), cells.clone(), sent.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while stop.load(Ordering::Acquire) == 0 {
+                    drain(&feed, &cells, &sent);
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let announcers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (feed, cells, clock) = (feed.clone(), cells.clone(), clock.clone());
+                std::thread::spawn(move || {
+                    let mut next = rng(0xD1B5_4A32_D192_ED03 ^ (t as u64 + 1));
+                    for i in 0..ANNOUNCES {
+                        let from = (next() % 48) as usize;
+                        let to = from + 1 + (next() % 16) as usize;
+                        let cell = t * ANNOUNCES + i;
+                        let (number, slot) = loop {
+                            let mut feed = feed.lock().unwrap();
+                            let number = feed.next;
+                            if let Some(slot) = FLIGHTS.reserve(number, from, to) {
+                                feed.next += 1;
+                                feed.queue.push((number, from, to, cell));
+                                break (number, slot);
+                            }
+                            drop(feed);
+                            let mut spins = 0;
+                            while !FLIGHTS.any_free() {
+                                pause(&mut spins);
+                            }
+                        };
+                        if next().is_multiple_of(4) {
+                            for _ in 0..(next() % 2000) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        FLIGHTS.wait_before(number, from, to);
+                        cells[cell].store(clock.fetch_add(1, Ordering::SeqCst), Ordering::Release);
+                        FLIGHTS.land(slot);
+                    }
+                })
+            })
+            .collect();
+        for a in announcers {
+            a.join().unwrap();
+        }
+        stop.store(1, Ordering::Release);
+        drainer.join().unwrap();
+        drain(&feed, &cells, &sent);
+
+        let mut sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), THREADS * ANNOUNCES);
+        sent.sort_unstable_by_key(|s| s.0);
+        // For each byte, the clock of the last copy over it so far, in the
+        // order of the queue.
+        let mut last = [0u64; 64];
+        for &(number, from, to, bytes) in sent.iter() {
+            for (byte, held) in last.iter_mut().enumerate().take(to).skip(from) {
+                assert!(bytes > *held, "copy {number} over byte {byte} holds older bytes than one before it");
+                *held = bytes;
+            }
+        }
+        assert!((0..FLIGHT_SLOTS).all(|s| FLIGHTS.number[s].load(Ordering::Relaxed) == 0));
     }
 }
