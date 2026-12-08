@@ -58,6 +58,8 @@ pub(crate) struct Shadow {
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
+    /// `buffer`'s GPU address, asked of the host once ([`Shadow::buffer_gpu`]).
+    buffer_gpu: std::sync::OnceLock<u64>,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -1925,6 +1927,13 @@ impl Shadow {
         })
     }
 
+    /// The GPU address of `buffer`'s first byte: a buffer's never changes,
+    /// and asking the host is a call into it at every root view.
+    pub(crate) fn buffer_gpu(&self) -> u64 {
+        // SAFETY: a live buffer.
+        *self.buffer_gpu.get_or_init(|| unsafe { self.buffer.GetGPUVirtualAddress() })
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -1932,6 +1941,7 @@ impl Shadow {
         Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
+            buffer_gpu: std::sync::OnceLock::new(),
             data,
             gpu,
             start,
