@@ -243,6 +243,7 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 /// Host queue `queue` was told to wait for the other, for `why`
 /// (diagnostics).
 pub(crate) fn waited(queue: usize, why: usize) {
+    stall(STALL_WAITS + queue);
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
     #[cfg(not(feature = "diagnostics"))]
@@ -341,6 +342,42 @@ pub(crate) fn met_at(early: bool) {
     WRITES[if early { 10 } else { 11 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = early;
+}
+
+/// What [`stalls_report`] counts, in any build, while the card's time is
+/// summed (`crate::cardzones::times`): host `Barrier` and `ResourceBarrier`
+/// calls the title's barriers and the layer's waits make, of them those
+/// with a global barrier ALL / COMMON to ALL / COMMON, the
+/// `ExecuteCommandLists` calls of the title's submissions, and per host
+/// queue the waits it was told for the other.
+pub(crate) const STALL_BARRIER_CALLS: usize = 0;
+pub(crate) const STALL_FULL_BARRIERS: usize = 1;
+pub(crate) const STALL_EXECUTES: usize = 2;
+const STALL_WAITS: usize = 3;
+static STALLS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// One more of the [`STALLS`] place `what` (a `STALL_` place), if counted.
+#[inline]
+pub(crate) fn stall(what: usize) {
+    if crate::cardzones::times() {
+        STALLS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Behind the report of the card's time (`LARP_CARD_TIMES`): [`STALLS`]
+/// since the last report, `frames` being the frames of that time.
+pub(crate) fn stalls_report(frames: f64) {
+    let s = STALLS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "barriers and submissions (LARP_CARD_TIMES), per frame over {frames:.0} frames: {:.1} host barrier calls \
+         (the title's and the layer's waits), {:.1} of them with a full barrier (ALL>ALL); {:.1} ExecuteCommandLists \
+         of the title's submissions; waits for the other host queue: graphics {:.1}, compute {:.1}",
+        s[STALL_BARRIER_CALLS],
+        s[STALL_FULL_BARRIERS],
+        s[STALL_EXECUTES],
+        s[STALL_WAITS + GRAPHICS],
+        s[STALL_WAITS + COMPUTE],
+    );
 }
 
 /// The diagnostics report's line of the bottom-of-pipe writes, per frame.

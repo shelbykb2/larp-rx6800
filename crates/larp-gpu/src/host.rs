@@ -6008,7 +6008,7 @@ fn late_line(frames: f64) {
         return;
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::debug!(
+    let settles = format!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
@@ -6031,6 +6031,13 @@ fn late_line(frames: f64) {
         s[13],
         s[14],
     );
+    // How often the card is drained, and why (audit 3.9): at INFO where the
+    // card's time is summed, so a release log answers it.
+    if crate::cardzones::times() {
+        tracing::info!("{settles} (LARP_CARD_TIMES)");
+    } else {
+        tracing::debug!("{settles}");
+    }
     {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
@@ -8970,6 +8977,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            crate::queues::stall(crate::queues::STALL_EXECUTES);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -9005,6 +9013,7 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
+            crate::queues::stall(crate::queues::STALL_EXECUTES);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);

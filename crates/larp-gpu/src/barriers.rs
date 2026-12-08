@@ -1048,6 +1048,10 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
+    crate::queues::stall(crate::queues::STALL_BARRIER_CALLS);
+    if globals.contains(&FULL) {
+        crate::queues::stall(crate::queues::STALL_FULL_BARRIERS);
+    }
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
