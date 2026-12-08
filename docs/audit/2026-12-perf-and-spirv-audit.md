@@ -20,16 +20,16 @@
 
 | # | Kind | Win | Where | Expected | Risk, effort |
 |---|---|---|---|---|---|
-| 1 | GPU | Port the AMD register-pressure lowering (upstream `ca64b8f`): documented here, not implemented | `crates/larp-shader/src/emit/lower.rs:14988` | unknown; the commit reports 256 → 72 registers on an RX 7900 XT | medium, M |
+| 1 | GPU | Port the AMD register-pressure lowering (upstream `ca64b8f`): documented here, not implemented | `crates/larp-shader/src/emit/lower.rs:14988` | unknown; the commit reports 256 → 144 and 144 → 72 registers on single shaders (RX 7900 XT) | medium, M |
 | 2 | GPU | Choose the FSR version by measurement; the runtime picks the 4.1.2 ML upscaler | `crates/larp-gpu/src/fsr.rs:236` | 1-3 ms [guess] | low, no code |
 | 3 | GPU | Choose the frame generator by measurement | `crates/larp-gpu/src/dlssfg.rs:595` | 0-4 ms [earlier] | low, no code |
 | 4 | GPU | Fewer stalls: full barriers, unmerged barriers, a submission per group | `crates/larp-gpu/src/barriers.rs:1139` | 1-4 ms [guess] | medium, M |
 | 5 | GPU | Fewer dependent loads and non-uniform handles in emitted shaders | `crates/larp-shader/src/emit/lower.rs:10224` | unknown | medium, M |
-| 6 | Lock | A lock per block in place of `GLOBAL_TABLE_LOCK` (1.08 s blocked per second) | `apps/larp/src/hooks.rs:1055` | shorter recording span | medium, S-M |
-| 7 | Lock | Heap-feed copy outside its lock (0.67 s blocked per second) | `crates/larp-gpu/src/heapfeed.rs:501` | shorter recording span | medium, M |
+| 6 | Lock | A lock per block in place of `GLOBAL_TABLE_LOCK` (1.08 s blocked per second in the trace of the previous executable) | `apps/larp/src/hooks.rs:1055` | shorter recording span | medium, S-M |
+| 7 | Lock | Heap-feed copy outside its lock (0.67 s blocked per second, same trace) | `crates/larp-gpu/src/heapfeed.rs:501` | shorter recording span | medium, M |
 | 8 | CPU | Per-draw path: narrower invalidation, cached root views, state dedupe | `crates/larp-gpu/src/draw.rs:3030` | at most 2-5 ms | low-medium, M |
 | 9 | CPU | Descriptor writes: 6-8 global mutexes per placed view, needless retires | `crates/larp-gpu/src/descriptor.rs:1646` | shorter holds of lock 6 | low-medium, S-M |
-| 10 | Load | Warm start does nearly all of a pipeline's work before skipping it, 107,593 times | `crates/larp-gpu/src/pipeline/blobs.rs:670` | most of 17.5 s [guess] | low, M |
+| 10 | Load | Warm start does nearly all of a pipeline's work before skipping it, about 100,000 times | `crates/larp-gpu/src/pipeline/blobs.rs:670` | most of 17.5 s [guess] | low, M |
 
 **SPIR-V and Vulkan verdict: do not port now.** Keep DXIL and the D3D12 host and spend the effort on items 1-9.
 
@@ -66,6 +66,7 @@
 | `play.log` of 2026-12-08 21:14Z (413 lines, the installed build) | Configuration, 45 in-world five-second windows, pipeline counts, memory lines |
 | `system.log`, `options.ini`, `bin\launch.ps1` | Hardware, driver, the switches the launcher sets |
 | `cpu.etl` (1 GB, Windows Performance Recorder CPU profile, 2026-12-07 21:15 local) | CPU samples with stacks (50.7 s), context switches with stacks (30 s) |
+| `profile-cpu.txt` | The recorder's own six-line log: start and stop times of that trace, nothing else |
 | `git log` of `origin/main`, `upstream/main` and 42 upstream `perf/*`, `zeref/*`, `agent/*` branches | What exists upstream and is missing here |
 | `vulkaninfo` run on the target machine | What the Adrenalin 26.11.2 Vulkan driver exposes on the RX 6800 |
 | Vendor and specification pages (section 10) | D3D12 and SPIR-V status, FSR, XeSS, Anti-Lag 2, RDNA guidance |
@@ -74,7 +75,7 @@
 ### 1.2 Limits that apply to every number below
 
 - **One log, one configuration.** The only log on disk is Series S mode, FSR Balanced (1488x832), XeSS frame generation 2x. Nothing on disk is at FSR Quality or in Series X mode.
-- **The CPU trace is from a different executable and configuration.** It was recorded on 2026-12-07 with the build before `56937e6` (kept as `bin\larp.exe.before-display-size.bak`), in Series S mode, with `gpu_debug` on (per-draw DRED markers) and FSR frame generation instead of XeSS. The code line is the same; the marker cost is called out wherever it matters.
+- **The CPU trace is from a different executable and configuration.** It was recorded on 2026-12-07 with the build before `56937e6` (kept as `bin\larp.exe.before-display-size.bak`), in Series S mode, with `gpu_debug` on (per-draw DRED markers) and FSR frame generation instead of XeSS. Its binary carries the `LARP_TEXTURE_AT_CACHE` string and neither `LARP_PRESENT_SIZE` nor `LARP_DISPLAY_SIZE`, so it already held the hand-ported changes later committed in `51f96c1` except the present-size switch. The marker cost is called out wherever it matters.
 - **Card-time figures are from earlier sessions.** Every number tagged [earlier] comes from the project's memory notes of runs with `LARP_CARD_TIMES=1` on older builds. Those logs are gone, the builds differ, and the switch itself costs frame rate (about 20 fps with it against 25 without, in one run). They are used for direction, not for arithmetic.
 - **Trace units.** Trace figures are thread-CPU or thread-blocked milliseconds per second of wall time, summed over all threads (about eight record at once). They must not be added into frame milliseconds.
 - **No Radeon GPU Profiler or Analyzer run was made.** Every GPU-side cause in section 3 is a hypothesis with a named measurement.
@@ -192,7 +193,7 @@ From the project's memory notes, older builds, `LARP_CARD_TIMES=1` [earlier]:
 - **Quality: card-bound.** 42 ms busy with 6.7 ms idle leaves little doubt, even allowing for the timing overhead.
 - **Balanced: undetermined, probably co-limited.** The card was busy about 60% of the frame and idle the rest, waiting for a submission that the recording threads had not yet handed over. The current build is faster (31 fps against 25) and has not been measured with card timing. The F9 overlay's "GPU %" decides it at no cost.
 - **Resolution-dependent work.** Going from Balanced to Quality adds 33% more pixels and cost 5.2 ms (39.8 → 45.0 ms) [earlier]. By that measure about 16 ms of the Balanced frame scales with render pixels and about 24 ms does not.
-- **GPU efficiency against the console.** A Series S has 20 compute units (a widely reported figure; no primary page was fetched) and an RX 6800 has 60, at a higher clock (section 10). The title holds its frame budget on the console; under the layer the RX 6800 needs 28-42 ms for a smaller picture. Part of that is added work (the FSR 4.1.2 ML pass, frame generation, a 4K interface plane), but no single program dominates, so the remainder is systemic: how shaders are compiled, how often the pipeline is stalled, or both. That is where section 3 starts.
+- **GPU efficiency against the console.** A Series S has 20 compute units (a widely reported figure; no primary page was fetched) and an RX 6800 has 60, at a higher clock (section 10). The title's own Series S settings are a 1920x1080 output at 30 frames a second (`play.log:23`), and a code comment gives its own upscaler's render scale as 0.6667 on both consoles (`apps/larp/src/hooks.rs:1635`): about 1280x720, 0.92 million pixels, in 33 ms on the console [code comment; UNVERIFIED on a console]. Under the layer the card was busy about 42 ms for 1712x960, 1.64 million pixels [earlier]. That is about 1.4 times the console's pixel rate from three times the compute units at a higher clock. The comparison is crude: 33 ms is the console's frame interval, so an upper bound on its busy time; about 24 ms of the frame here did not scale with pixels; and the console's settings in that mode are not known to match this run. The card-bound reading rests on the 42 ms measurement, not on this comparison. But it says the translated workload gets well under half of what the hardware ratio suggests. Part of the cost is added work (the FSR 4.1.2 ML pass, frame generation, a 4K interface plane), but no single program dominates, so the remainder is systemic: how shaders are compiled, how often the pipeline is stalled, or both. That is where section 3 starts.
 
 ---
 ## 3. Overhead in the layer, ranked
@@ -272,7 +273,8 @@ Each finding gives where it is, the evidence, how to measure it, the fix, and th
 
 - **Where.** `apps/larp/src/hooks.rs:1055` declares one mutex for all of the title's global blocks. The replacement for the title's two bind functions takes it (`apps/larp/src/hooks.rs:1090`, falling back to a blocking lock at `:1102`) and holds it while the title's original function rewrites the block's shared table.
 - **Why it exists.** The title takes no lock there; on the console the card reads the entries after every rewrite. The layer reads them as each draw is recorded, so a draw on one thread could meet another thread's rewrite and read a null entry for a frame. The lock is a correctness fix and must stay in some form.
-- **Evidence.** 251 blocked acquisitions a second, 4.30 ms each on average: 1,080 ms of recording-thread time blocked per second [measured]. A 4 ms wait means the holder spends milliseconds inside the title's rewrite, which itself runs the layer's view-creation path (section 3.8), so every lock taken there is held under this one.
+- **Evidence.** 251 blocked acquisitions a second, 4.30 ms each on average: 1,080 ms of recording-thread time blocked per second [measured, previous executable]. A 4 ms wait means the holder spends milliseconds inside the title's rewrite, which itself runs the layer's view-creation path (section 3.8), so every lock taken there is held under this one.
+- **Not explained by seqlock sleeps.** The same trace shows about 10 sleeps a second in the record seqlock (3.8, R7), about 3 ms each: 30 ms a second in all. Even if every one happened in a lock holder with seven threads queued behind it, that is under a fifth of the blocked time.
 - **Measure.** The code already counts first binds and collisions (`GLOBAL_TABLE_COUNTS`), but logs them at debug. Print both with the frame line. In a trace: wait analysis on `global_table_bound_gfx`.
 - **Fix.** One lock per block, indexed by the block number the function already computes, in place of one for all blocks. Two threads rewriting different blocks then no longer wait for each other; two threads at the same block still do, which is the case the lock is for. Shortening section 3.8 shortens every hold as well.
 - **Win.** Up to the blocked time, as a shorter recording span. The wall effect is unmeasured, and the trace is from the older executable.
@@ -317,7 +319,7 @@ Each finding gives where it is, the evidence, how to measure it, the fix, and th
 | R4 | Each staged buffer view finds its host copy twice | `crates/larp-gpu/src/descriptor/host.rs:2682`, `:2356` | Return what the first lookup found | Low | S-M |
 | R5 | The per-thread cache of lookup answers covers only the fed heap; every other lookup takes the shared read lock and a 64-step range scan | `crates/larp-gpu/src/shadow.rs:4445`, `:4139`, `:3445` | Cache every non-object answer | Medium | S |
 | R6 | Looking up a table-entry view takes the global views mutex; sampler tables still do this per entry per draw | `crates/larp-gpu/src/descriptor.rs:1523`; `crates/larp-gpu/src/draw.rs:4950` | Make the views table readable without the lock; stage samplers like views | Medium | M |
-| R7 | The record seqlock sleeps 1 ms after 2,048 spins, with a slot-stripe mutex held, and nothing counts the sleeps in release | `crates/larp-gpu/src/descriptor.rs:1339`, `:1378`; `crates/larp-gpu/src/descriptor/host.rs:1740`, `:1757` | Add a release counter first; widen the 64 stripes (`crates/larp-gpu/src/descriptor.rs:1298`) only if it is non-zero | Low | S |
+| R7 | The record seqlock sleeps 1 ms after 2,048 spins, in one caller with a slot-stripe mutex held, and nothing counts the sleeps in release. The trace shows 8.4 such sleeps a second under `staged_record` and 1.2 under `make_from`, lasting about 3 ms each [measured, previous executable, which very likely already had the 2,048-spin budget: UNVERIFIED] | `crates/larp-gpu/src/descriptor.rs:1339`, `:1378`; `crates/larp-gpu/src/descriptor/host.rs:1740`, `:1757` | Add a release counter to confirm it on the installed build; then widen the 64 stripes (`crates/larp-gpu/src/descriptor.rs:1298`). Ten 3 ms stalls a second on recording threads are a frame-time and hitch cost | Low | S |
 
 - **Evidence.** `create_placed_srv` is 90 ms/s as an entry point; `shadow::found` waits on the read lock 30 times a second for 1.8 ms each [measured]. The retire counters are always on (`crates/larp-gpu/src/host.rs:1063`) and the log shows 1,448-2,054 "objects waiting for a submission" [measured].
 - **Win.** R1-R5 together: 0.5-1 s of thread-CPU per 50 s and shorter holds of the lock in 3.5 [guess]. All of this section was read, not measured.
@@ -334,7 +336,7 @@ Each finding gives where it is, the evidence, how to measure it, the fix, and th
 
 - **Warm start.** The log shows `made=107593 held_ms=17519` (`play.log:221`): 93,827 listed pipelines plus 13,766 quad-mask variants. A graphics pipeline nobody has drawn yet is passed over only after both stages are translated, the root signature is serialised and created (`crates/larp-gpu/src/pipeline/host.rs:751`, `:1293`), each stage's DXIL is copied for hashing (`crates/larp-gpu/src/pipeline/host.rs:1247`) and the blob's file is checked; then `crates/larp-gpu/src/pipeline/blobs.rs:670` returns early. Roughly 100,000 root signatures are created to compute a file name.
   - **Fix.** Persist a "title key → blob name" index keyed by the shader-cache build key and skip the work for pass-overs; or memoise root signatures by blob hash (upstream `ecbd66e`, #2007, does this in a much larger change).
-  - **Measure.** The "all made" line prints the translation seconds and made/loaded counts (`crates/larp-gpu/src/pipeline/make.rs:1779`).
+  - **Measure.** The "host pipelines: all made" statement carries the translation seconds and made/loaded counts (`crates/larp-gpu/src/pipeline/make.rs:1779`), but that line is not in this `play.log`, so how the 17.5 s splits is UNVERIFIED. A Tracy build has zones for the pipeline and the blob read.
   - **Win.** Most of the 17.5 s [guess]. **Risk:** low. **Effort:** M.
 - **Variants queued by guess.** The 13,766 variants come from a target-set heuristic (`crates/larp-gpu/src/pipeline/make.rs:1191`, `:1196`); a comment in the same file records 451 pipelines with a drawn variant in one run. Queue the recorded ones first and the heuristic ones in the background. **Effort:** S.
 - **Repeated unpacking.** Each shader's code blob is inflated at least twice even on a cache hit (`crates/larp-gpu/src/pipeline.rs:407`, `crates/larp-shader/src/emit/by_hash.rs:465`), and again for each compute pipeline the title creates (`crates/larp-gpu/src/pipeline.rs:457`). This is start-up CPU only; the trace shows no shader inflate during play. Decode once per shader. **Effort:** S.
@@ -662,6 +664,8 @@ Set the upscaler mode in the options before starting. An F10 upscaler change in 
 - The cost of FSR 4.1.2 at Quality on an RX 6800, and of XeSS frame generation on this card.
 - Whether Intel's proxy `Present` blocks.
 - Per-frame counts of host submissions, barriers and settles (diagnostics-only counters, or debug-level lines).
+- Whether the traced executable had the 2,048-spin read budget, and how often the seqlock sleeps on the installed build.
+- How the 17.5 s start-up hold splits between translation, root signatures and file checks.
 - The Series X preset, and which of its settings cost the 8 ms.
 - How much CPU-read write-combined memory there is per frame, and the split of kernel time.
 - That the closure the profile calls `stand::closure$7` is the owed-entry walk (compiler numbering).
@@ -678,7 +682,7 @@ Set the upscaler mode in the options before starting. An F10 upscaler change in 
 
 **Local**
 - The worktree at `51f96c1`; `docs/environment-variables.md`; `CHANGELOG.md`; `shaders/replace/README.md`.
-- `%LOCALAPPDATA%\Larp-amd-4.6\logs\play.log`, `system.log`, `cpu.etl`; `%LOCALAPPDATA%\Larp-amd-4.6\options.ini`; `%LOCALAPPDATA%\Larp-amd-4.6\bin\launch.ps1`.
+- `%LOCALAPPDATA%\Larp-amd-4.6\logs\play.log`, `system.log`, `cpu.etl`, `profile-cpu.txt`; `%LOCALAPPDATA%\Larp-amd-4.6\options.ini`; `%LOCALAPPDATA%\Larp-amd-4.6\bin\launch.ps1`.
 - `git log` of `origin/main` (`6b5c936`), `upstream/main` (`4cca837`), `upstream/release/amd-v1.2.4` (`1c9c236`) and the upstream performance branches, as fetched 2026-12-08.
 - `vulkaninfo` on the target machine (Adrenalin 26.11.2, Vulkan 1.4.315).
 - The project's memory notes for the [earlier] measurements.
