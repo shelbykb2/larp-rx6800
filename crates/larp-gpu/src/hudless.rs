@@ -125,10 +125,20 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
+        const NAMED: usize = 24;
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        // `SEEN`'s keys, read without its lock: the draws of one pipeline
+        // into the presented texture come every frame from every thread.
+        static SEEN_NOW: [AtomicUsize; NAMED] = [const { AtomicUsize::new(0) }; NAMED];
         let key = std::ptr::from_ref(pipeline) as usize;
+        if SEEN_NOW[NAMED - 1].load(Ordering::Relaxed) != 0
+            || SEEN_NOW.iter().any(|s| s.load(Ordering::Relaxed) == key)
+        {
+            return;
+        }
         let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
+        if !seen.contains(&key) && seen.len() < NAMED {
+            SEEN_NOW[seen.len()].store(key, Ordering::Relaxed);
             seen.push(key);
             let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
             tracing::info!(

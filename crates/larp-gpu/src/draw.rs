@@ -1592,12 +1592,70 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Counts every recording thread adds to at each draw or dispatch, each
+/// thread on a line of memory of its own (one shared line went from core
+/// to core at every draw), summed when read.
+mod tally {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub(super) const DRAWN: usize = 0;
+    pub(super) const DISPATCHED: usize = 1;
+    const COUNTS: usize = 2;
+
+    #[repr(align(128))]
+    #[derive(Default)]
+    struct Line([AtomicU64; COUNTS]);
+
+    /// The lines of the threads alive, and what the threads gone counted.
+    static LINES: Mutex<(Vec<Arc<Line>>, [u64; COUNTS])> = Mutex::new((Vec::new(), [0; COUNTS]));
+
+    fn lines() -> std::sync::MutexGuard<'static, (Vec<Arc<Line>>, [u64; COUNTS])> {
+        LINES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Mine(Arc<Line>);
+
+    impl Drop for Mine {
+        fn drop(&mut self) {
+            let mut lines = lines();
+            lines.0.retain(|l| !Arc::ptr_eq(l, &self.0));
+            for (gone, count) in lines.1.iter_mut().zip(&self.0.0) {
+                *gone += count.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    thread_local! {
+        static MINE: Mine = {
+            let line = Arc::new(Line::default());
+            lines().0.push(line.clone());
+            Mine(line)
+        };
+    }
+
+    /// One more of `count` on this thread.
+    pub(super) fn add(count: usize) {
+        // Only this thread writes its line, so no locked add is needed.
+        let added = MINE.try_with(|mine| {
+            let at = &mine.0.0[count];
+            at.store(at.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        });
+        if added.is_err() {
+            lines().1[count] += 1;
+        }
+    }
+
+    /// `count` over every thread so far.
+    pub(super) fn total(count: usize) -> u64 {
+        let lines = lines();
+        lines.0.iter().map(|l| l.0[count].load(Ordering::Relaxed)).sum::<u64>() + lines.1[count]
+    }
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    tally::total(tally::DRAWN)
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -1847,10 +1905,8 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    tally::total(tally::DISPATCHED)
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -4042,7 +4098,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        tally::add(tally::DISPATCHED);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4861,7 +4917,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    tally::add(tally::DRAWN);
                     true
                 }
                 Err(_) => false,
@@ -6236,7 +6292,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            tally::add(tally::DRAWN);
         }
         self.queried(list, ran);
         if !ran {
@@ -6410,7 +6466,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            tally::add(tally::DRAWN);
         }
         self.queried(list, ran);
         if !ran {
@@ -6642,9 +6698,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            tally::add(tally::DISPATCHED);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            tally::add(tally::DRAWN);
         }
         true
     }
@@ -7310,6 +7366,29 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod tally_tests {
+    use super::tally;
+
+    #[test]
+    fn counts_of_threads_gone_stay_in_the_total() {
+        let before = tally::total(tally::DISPATCHED);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        tally::add(tally::DISPATCHED);
+                    }
+                });
+            }
+        });
+        for _ in 0..10 {
+            tally::add(tally::DISPATCHED);
+        }
+        assert!(tally::total(tally::DISPATCHED) >= before + 4010);
     }
 }
 
