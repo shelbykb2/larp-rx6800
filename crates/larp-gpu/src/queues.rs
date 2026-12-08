@@ -380,17 +380,38 @@ pub(crate) fn stalls_report(frames: f64) {
         "barriers and submissions (LARP_CARD_TIMES), per frame over {frames:.0} frames: {:.1} host barrier calls \
          (the title's and the layer's waits), {:.1} of them with a full barrier (ALL>ALL); {:.1} ExecuteCommandLists \
          of the title's submissions, {:.1} of them groups beyond one per submission (a list ending at a value write \
-         another queue may wait for); waits for the other host queue: graphics {:.1}, compute {:.1}; {:.1} held \
+         another queue may wait for{}); waits for the other host queue: graphics {:.1}, compute {:.1}; {:.1} held \
          parts sent apart whose next part stood only at waits met already; {:.1} title host lists sent holding no work",
         s[STALL_BARRIER_CALLS],
         s[STALL_FULL_BARRIERS],
         s[STALL_EXECUTES],
         s[STALL_GROUPS],
+        if join_write_groups() { "; not cut, LARP_JOIN_WRITE_GROUPS=1" } else { "" },
         s[STALL_WAITS + GRAPHICS],
         s[STALL_WAITS + COMPUTE],
         s[STALL_PARTS_APART],
         s[STALL_UNTOUCHED],
     );
+}
+
+/// `LARP_JOIN_WRITE_GROUPS=1`: a title submission sent ahead is not cut
+/// into groups at the lists that end at a value write another queue may
+/// wait for (`crate::host::Host::send_groups`), saving an
+/// `ExecuteCommandLists` and a fence signal per such list; a queue waiting
+/// for one of those writes then goes on only once the whole submission has
+/// run. Off by default: whether that later start costs more than the
+/// calls save is not known.
+pub(crate) fn join_write_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_JOIN_WRITE_GROUPS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "host submissions: not cut at value writes (LARP_JOIN_WRITE_GROUPS=1); a queue waiting for one goes on once the whole submission has run"
+            );
+        }
+        on
+    })
 }
 
 /// The diagnostics report's line of the bottom-of-pipe writes, per frame.

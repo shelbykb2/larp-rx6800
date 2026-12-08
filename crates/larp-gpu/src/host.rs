@@ -9725,7 +9725,7 @@ impl Host {
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
             groups_of.push(ends.len());
-            if late && list.ends_at_write() {
+            if late && list.ends_at_write() && !crate::queues::join_write_groups() {
                 ends.push(lists.len());
             }
         }
