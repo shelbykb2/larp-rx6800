@@ -800,6 +800,48 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// SOP2 `s_add_u32 s<s>, s<s>, 1`.
+    const fn s_add_one(s: u32) -> u32 {
+        0x8000_0000 | s << 16 | 129 << 8 | s
+    }
+    /// SOPC `s_cmp_ge_u32 s<a>, s<b>`.
+    const fn s_cmp_ge_u32(a: u32, b: u32) -> u32 {
+        0xBF00_0000 | 9 << 16 | b << 8 | a
+    }
+    /// SOPP `s_branch` (2) or `s_cbranch_scc1` (5) to `skip` dwords from the next instruction.
+    const fn sopp_branch(op: u32, skip: i16) -> u32 {
+        0xBF80_0000 | op << 16 | skip as u16 as u32
+    }
+
+    /// `LARP_LOOP_EXIT` (`lower::Lower::folded_latch`): a loop that counts to a root constant,
+    /// whose back edge is a block of its own behind the branch that leaves the loop. Below the
+    /// iteration limit (4,096 passes in a compute program) it ends where the console's does.
+    /// Past it, with the switch the lane leaves through the loop's exit and stores the count
+    /// at the limit; without it the lane returns before the store and the buffer keeps the
+    /// case before's.
+    #[test]
+    fn a_loop_whose_latch_is_its_own_block_leaves_through_its_exit_at_the_limit() {
+        let body = [
+            s_mov_b32(12, 0x80),
+            s_add_one(12),
+            s_cmp_ge_u32(12, 0),
+            sopp_branch(5, 1),
+            sopp_branch(2, -4),
+            vop1(0x001, 0, sgpr(12)),
+        ];
+        let shader = build_valu_cs(&body);
+        let folded = super::super::loop_exit();
+        let cases = [[1, 0, 0, 0], [5, 0, 0, 0], [100, 0, 0, 0], [4096, 0, 0, 0], [7, 0, 0, 0], [5000, 0, 0, 0]];
+        run_cases(&shader, &cases, |label, case, got| {
+            let want = match case[0] {
+                5000 if folded => 4096,
+                5000 => 7,
+                n => n,
+            };
+            assert_eq!(got, want, "{label}: count to {} (LARP_LOOP_EXIT {folded})", case[0]);
+        });
+    }
+
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
     /// VOPC `v_cmp_eq_u32 vcc_lo, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).

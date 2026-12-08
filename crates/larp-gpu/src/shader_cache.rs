@@ -73,7 +73,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// The translation settings this host runs with, as both keys take them
 /// ([`build`]): the package version, the loop limit, the view heap's null
 /// slot and the end of the title's slots there (the caller probes them
-/// first), the wave forms, the BVH fences, the heap index forms, the
+/// first), the wave forms, the BVH fences, the heap index forms, the loop
+/// exit and join edge forms as this host takes them, the
 /// programs marked non-uniform, every `LARP_` switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes.
 fn host_values(hash: &mut blake3::Hasher) {
@@ -86,11 +87,16 @@ fn host_values(hash: &mut blake3::Hasher) {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     // And whether the host runs waves of 32 (wave64 programs are made
-    // for them then), and whether AMD BVH atomic fences are active.
+    // for them then), whether AMD BVH atomic fences are active, and the
+    // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
+    // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
+    // the environment says.
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.

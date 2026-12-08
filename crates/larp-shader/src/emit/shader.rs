@@ -1147,6 +1147,12 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`LARP_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; on the module as the lowering
+        // made it, before the latches are made one)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         if kind == 0 && super::lower::defer_pixel_discards() {
             self.m.unify_pixel_discards();
         }
