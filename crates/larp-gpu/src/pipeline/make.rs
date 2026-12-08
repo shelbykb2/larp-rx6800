@@ -164,8 +164,10 @@ impl Pending {
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let began = Instant::now();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
+            PASSING_OVER_NS.fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -345,6 +347,10 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Of [`KEPT_FOR_DRAWS`]: kept from their making on because a draw of an
 /// earlier run asked for them ([`drawn_before`]).
 static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+/// The time, in ns since the start, of the makes that ended in a pass-over
+/// (`super::blobs::unless_on_disk`): with the translations they waited for
+/// or made, read by [`say_start_up`].
+static PASSING_OVER_NS: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_KEEP_DRAWN` (default on; `0` or `off` turns it off): the graphics
 /// pipelines draws ask for are listed on disk (`super::created::note_drawn`),
@@ -1383,6 +1389,7 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    say_start_up();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);
@@ -1782,6 +1789,29 @@ fn say_drained() {
             "host pipelines: all made"
         );
     }
+}
+
+/// The hold ended: where its time went, at info level so that a release
+/// build's log has it ("host pipelines: all made" is a debug line). The
+/// workers' and translations' times are summed over threads, so they can
+/// exceed `held_ms`.
+fn say_start_up() {
+    use super::blobs::{LOADED, MADE, PASSED_OVER};
+    let ms = |ns: &AtomicU64| ns.load(Ordering::Relaxed) / 1_000_000;
+    tracing::info!(
+        held_ms = held_ms(),
+        workers = WORKERS.load(Ordering::Relaxed),
+        workers_making_ms = ms(&WORKER_NS[1]),
+        workers_waiting_ms = ms(&WORKER_NS[0]),
+        translating_ms = ms(&super::TRANSLATION_NS[0]),
+        waiting_for_translations_ms = ms(&super::TRANSLATION_NS[1]),
+        passed_over_blob_on_disk = PASSED_OVER.load(Ordering::Relaxed),
+        passing_over_ms = ms(&PASSING_OVER_NS),
+        loaded_from_blob = LOADED.load(Ordering::Relaxed),
+        compiled = MADE.load(Ordering::Relaxed),
+        made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+        "pipelines: start-up time (the workers' and translations' ms are summed over threads)"
+    );
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
