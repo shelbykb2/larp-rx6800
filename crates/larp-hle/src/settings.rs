@@ -745,11 +745,15 @@ pub unsafe fn applying(block: *mut u8) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
+    let mut untested = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first && o.def.page == larp_game::settings::Page::Untested {
+            untested.push(format!("{}={}", o.def.key, o.number(was)));
+        }
         match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
             None => o.title = Some(was),
             Some(v) => {
@@ -783,6 +787,7 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("settings       the title's own untested values: {}", untested.join(", "));
     }
 }
 

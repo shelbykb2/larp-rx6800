@@ -2647,8 +2647,25 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return;
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if slices == 0 || mips == 0 {
+        return;
+    }
+    // Bind invariant descriptor heap, root signature, PSO and topology once
+    // before the (slice, mip) loop instead of re-binding on every subresource.
+    // SAFETY: an open list; the pass's heap, root signature and pipeline live
+    // for the process.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -2690,9 +2707,6 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -2709,9 +2723,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -12859,6 +12870,30 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 /// the title's, and with two buffers a present of ours waited for a buffer
 /// to come free, under the presenting side's lock, which the title's present
 /// waits for (`crate::dlssfg`): the frame it ends waited with it.
+/// `LARP_PRESENT_SIZE=game`: the window's picture has the size of the title's
+/// own picture (the first plane), and larger interface planes are scaled down
+/// onto it; otherwise (`largest`, the default) it has the largest plane's size.
+fn picture_is_the_titles() -> bool {
+    static GAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GAME.get_or_init(|| {
+        let asked = std::env::var("LARP_PRESENT_SIZE").ok();
+        let game = match asked.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+            None => false,
+            Some(v) if v == "game" => true,
+            Some(v) if v == "largest" => false,
+            Some(v) => {
+                tracing::warn!(value = %v, "LARP_PRESENT_SIZE: not game or largest; the largest plane's size is kept");
+                false
+            }
+        };
+        tracing::info!(
+            size_of = if game { "the title's own picture" } else { "the largest plane" },
+            "present: the window's picture size (LARP_PRESENT_SIZE)"
+        );
+        game
+    })
+}
+
 fn buffers() -> u32 {
     static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BUFFERS.get_or_init(|| {
@@ -13464,22 +13499,26 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        let (width, height) =
+            if picture_is_the_titles() { own } else { over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))) };
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
-        if !over.is_empty() {
-            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !ONCE.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
+        {
+            static SHAPES: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+            let shapes: Vec<(u32, u32)> = std::iter::once(own).chain(over.iter().map(|plane| (plane.2, plane.3))).collect();
+            let mut seen = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+            if *seen != shapes {
+                tracing::info!(
                     first = ?own,
-                    over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
+                    over = ?&shapes[1..],
                     picture = ?(width, height),
                     frame,
-                    "present: the title presents more than one plane; the later ones are blended over the first"
+                    "present: the planes the title presents (the later ones are blended over the first); the window's picture has the largest one's size"
                 );
+                *seen = shapes;
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
