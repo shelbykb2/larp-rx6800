@@ -94,7 +94,7 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -741,13 +741,18 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        if self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words }).is_none() {
+            slot_counted(handle, 1);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            slot_counted(handle, -1);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        slot_counted(handle, -1);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -787,6 +792,30 @@ impl Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+/// The title slots in the registry's `by_handle` and `lingering`, counted
+/// by [`slot_bucket`] and changed with the registry locked: a slot whose
+/// bucket counts none is in neither, which [`not_shown`] tells without the
+/// lock.
+static SLOT_COUNTS: [AtomicU32; SLOT_BUCKETS] = [const { AtomicU32::new(0) }; SLOT_BUCKETS];
+const SLOT_BUCKETS: usize = 1 << 16;
+
+/// The bucket of [`SLOT_COUNTS`] of the title slot at `handle`: by its
+/// 32-byte slot.
+fn slot_bucket(handle: u64) -> &'static AtomicU32 {
+    &SLOT_COUNTS[(handle >> 5) as usize % SLOT_BUCKETS]
+}
+
+/// The title slot at `handle` entered (1) or left (-1) one of the
+/// registry's maps of slots.
+fn slot_counted(handle: u64, by: i32) {
+    use std::sync::atomic::Ordering::Release;
+    if by > 0 {
+        slot_bucket(handle).fetch_add(by.unsigned_abs(), Release);
+    } else {
+        slot_bucket(handle).fetch_sub(by.unsigned_abs(), Release);
+    }
+}
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -1659,7 +1688,9 @@ pub(crate) fn unshown(handle: u64) {
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if slot_bucket(handle).load(std::sync::atomic::Ordering::Acquire) > 0 {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
 }
 
@@ -2256,6 +2287,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                slot_counted(*handle, -1);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2629,7 +2661,12 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
                 if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                    // Counted in before out: the slot is never seen as
+                    // showing nothing on its way between the two.
+                    if r.lingering.insert(handle, (shown, hosted.clone())).is_none() {
+                        slot_counted(handle, 1);
+                    }
+                    slot_counted(handle, -1);
                 }
                 unbind.push((handle, hosted));
             }
