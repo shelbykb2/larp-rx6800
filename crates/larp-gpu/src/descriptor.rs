@@ -1375,8 +1375,36 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             spins_left -= 1;
             spin_loop();
         } else {
+            let slept_at = std::time::Instant::now();
             sleep(std::time::Duration::from_millis(1));
+            READ_SLEEPS[0].fetch_add(1, Ordering::Relaxed);
+            READ_SLEEPS[1].fetch_add(slept_at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+    }
+}
+
+/// [`read_record`]'s sleeps in every build: how many, and their µs.
+static READ_SLEEPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`read_record`]'s sleeps since the start: how many, and their µs.
+pub(crate) fn read_sleeps() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (READ_SLEEPS[0].load(Relaxed), READ_SLEEPS[1].load(Relaxed))
+}
+
+/// Says in the log the record reads that slept since the last call, if
+/// any did (called with the frame line).
+pub(crate) fn read_sleeps_line() {
+    static SAID: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let (n, us) = read_sleeps();
+    let new = n.saturating_sub(SAID[0].swap(n, Relaxed));
+    let new_us = us.saturating_sub(SAID[1].swap(us, Relaxed));
+    if new > 0 {
+        tracing::info!(
+            "view records read while being written: slept 1 ms {new} times since the last line, {:.1} ms in all              ({n} times so far)",
+            new_us as f64 / 1000.0
+        );
     }
 }
 

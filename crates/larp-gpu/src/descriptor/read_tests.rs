@@ -97,4 +97,5 @@ fn contended_reader_retries_until_the_record_is_published() {
         drop(resume);
         assert_eq!(reader.join().unwrap(), last);
     });
+    assert!(super::read_sleeps().0 >= 1);
 }
