@@ -480,6 +480,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Stages' own lists put into scratch memory lately
+    /// ([`State::put_again`]).
+    own_put: Vec<OwnPut>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -858,6 +861,17 @@ impl State {
         self.list_views.clear();
         self.tables_gone = true;
     }
+}
+
+/// A stage's own lists as [`State::put_again`] put them: the list's id,
+/// the title heap, the words, their chunk and byte offset.
+#[derive(Default)]
+struct OwnPut {
+    list: u64,
+    heap_key: usize,
+    words: Vec<u32>,
+    chunk: usize,
+    offset: u64,
 }
 
 /// A table slot index. `tablefill::INDEX` is the complete index field in
@@ -2219,6 +2233,7 @@ impl State {
             lent,
             singles,
             list_views,
+            own_put,
             tables_gone,
             upload_blocks,
             part,
@@ -2287,6 +2302,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        own_put.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -5344,7 +5360,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = self.put_again(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5843,6 +5859,34 @@ impl State {
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
+    }
+
+    /// [`State::put`] of a stage's own lists, or where the same words were
+    /// put lately in this recording of `list`: scratch memory is written
+    /// once and only ever read until the list's reset (a new id), and the
+    /// chunk's view stands while `list_views` has it.
+    fn put_again(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+    ) -> Option<(usize, u64)> {
+        const KEPT: usize = 8;
+        let id = list.id();
+        if let Some(p) = self.own_put.iter().find(|p| p.list == id && p.heap_key == heap_key && p.words == words)
+            && self.list_views.contains_key(&(heap_key, p.chunk))
+        {
+            return Some((p.chunk, p.offset));
+        }
+        let (chunk, offset) = self.put(list, heap_key, host, words)?;
+        self.own_put.retain(|p| p.list == id);
+        let mut put = if self.own_put.len() >= KEPT { self.own_put.remove(0) } else { OwnPut::default() };
+        put.words.clear();
+        put.words.extend_from_slice(words);
+        (put.list, put.heap_key, put.chunk, put.offset) = (id, heap_key, chunk, offset);
+        self.own_put.push(put);
+        Some((chunk, offset))
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
