@@ -3675,6 +3675,11 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// The shader writes (host copy, address, bytes) of the steps from
+    /// `copies[gpu_writes_from..]`, all of them `Step::GpuWrite`
+    /// ([`HostList::defer_gpu_write`]).
+    gpu_writes: FastSet<(usize, usize, usize)>,
+    gpu_writes_from: usize,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3749,6 +3754,8 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            gpu_writes,
+            gpu_writes_from,
             textures,
             writes,
             backs,
@@ -3776,6 +3783,8 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        gpu_writes.reuse();
+        *gpu_writes_from = 0;
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -11284,15 +11293,27 @@ impl HostList {
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
+    ///
+    /// Not again while the steps since the same write are all shader
+    /// writes: such a step flushes its own copy's refreshes and declares
+    /// its range (`Shadow::writing`), so a second one finds nothing to
+    /// flush and its range declared. Any other step (a refresh, a title
+    /// copy, a fill) ends the run.
     pub(crate) fn defer_gpu_write(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        let deferred = &mut *deferred;
+        if deferred.gpu_writes_from + deferred.gpu_writes.len() != deferred.copies.len() {
+            deferred.gpu_writes.clear();
+            deferred.gpu_writes_from = deferred.copies.len();
+        }
+        if deferred.gpu_writes.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len)) {
+            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
