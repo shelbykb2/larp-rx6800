@@ -1527,8 +1527,18 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
+        use windows::core::Interface;
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-made over the resource it shows (as `keep_shown`): the
+            // slot's own reference keeps it, and the one passed in goes.
+            if let (Some(k), Some(r)) = (kept.as_ref(), resource.as_ref())
+                && k.as_raw() == r.as_raw()
+            {
+                return;
+            }
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
