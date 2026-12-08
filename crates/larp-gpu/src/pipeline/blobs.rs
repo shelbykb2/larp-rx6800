@@ -534,6 +534,20 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// Whether the pipeline named `name`, of `kind`, is passed over
+/// ([`unless_on_disk`]), and if so counts it and says so to
+/// [`passed_over`]: what [`pipeline`] decides before it creates anything,
+/// for a caller to ask first and spare the work that only the creation
+/// needs (the root signature's creation, `super::host`).
+pub(crate) fn pass_over(kind: &str, name: &str) -> bool {
+    if !(WARMING.get().0 && kind != "compute" && on_disk(name)) {
+        return false;
+    }
+    WARMING.set((true, true));
+    PASSED_OVER.fetch_add(1, Relaxed);
+    true
+}
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
@@ -667,9 +681,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
+    if pass_over(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind_name = kind;
@@ -949,6 +961,66 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod pass_over_tests {
+    use super::*;
+
+    fn queued(name: &str) {
+        QUEUED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_owned(), Arc::from(&b"blob"[..]));
+    }
+
+    #[test]
+    fn a_name_is_its_parts_length_prefixed() {
+        let root = [1u8, 2, 3];
+        let (vs, ps) = ([4u8; 5], [6u8; 7]);
+        let mut h = blake3::Hasher::new();
+        for part in [&b"graphics"[..], &root, &vs, &ps, b"state"] {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        let expected = h.finalize().to_hex()[..32].to_owned();
+        assert_eq!(name("graphics", &root, &[&vs, &ps], "state"), expected);
+        assert_eq!(name("graphics", &root, &[&vs, &ps], "state"), "a28ba590d43e2f5fdcbab29e253fb6a9");
+    }
+
+    #[test]
+    fn an_absent_stage_is_an_empty_part() {
+        let root = [1u8, 2, 3];
+        let vs = [4u8; 5];
+        let absent: &[u8] = &[];
+        assert_eq!(name("graphics", &root, &[&vs, absent], "s"), name("graphics", &root, &[&vs, &Vec::new()], "s"));
+        assert_ne!(name("graphics", &root, &[&vs, absent], "s"), name("graphics", &root, &[&vs], "s"));
+    }
+
+    #[test]
+    fn passed_over_only_while_warming_for_an_entry_there() {
+        let there = "pass-over-test-there-0000000000000";
+        queued(there);
+        assert_eq!(unless_on_disk(true, || pass_over("graphics", there)), (true, true));
+        assert_eq!(unless_on_disk(true, || pass_over("mesh", there)), (true, true));
+        assert_eq!(unless_on_disk(true, || pass_over("compute", there)), (false, false));
+        assert_eq!(unless_on_disk(false, || pass_over("graphics", there)), (false, false));
+        let absent = "pass-over-test-absent-00000000000000";
+        assert_eq!(unless_on_disk(true, || pass_over("graphics", absent)), (false, false));
+        assert!(!passed_over(), "the flags are reset after the warming call");
+    }
+
+    #[test]
+    fn the_creation_is_not_called_for_a_pipeline_passed_over() {
+        let there = "pass-over-test-creation-000000000000";
+        queued(there);
+        let (made, passed) = unless_on_disk(true, || {
+            pipeline(there, "graphics", |_| panic!("created a pipeline that was passed over"))
+        });
+        assert!(passed);
+        assert_eq!(made.err().map(|e| e.code()), Some(windows::Win32::Foundation::E_ABORT));
+    }
 }
 
 #[cfg(test)]

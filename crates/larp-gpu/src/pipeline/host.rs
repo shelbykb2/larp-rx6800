@@ -358,6 +358,16 @@ pub(crate) struct Stage {
     pub(crate) plan: Plan,
 }
 
+/// The fields of a [`Stage`] the root signature lays out, before the
+/// pipeline is known to be made.
+#[derive(Default)]
+struct Binds {
+    user_data: Option<(u32, u32)>,
+    root_cbvs: Vec<(u8, u32)>,
+    root_srvs: Vec<(u8, u32)>,
+    root_uavs: Vec<(u8, u32)>,
+}
+
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
@@ -618,25 +628,13 @@ impl HostPipeline {
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
-        // signature is made.
+        // signature is serialized.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
-        let mut bound = Vec::new();
+        let mut binds = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
-            let t = &translated.host;
-            let mut stage = Stage {
-                shader: shader.clone(),
-                user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                plan: Plan::of(translated),
-            };
+            let t = &translation(shader, quad)?.host;
+            let mut stage = Binds::default();
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -746,14 +744,50 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            bound.push(stage);
+            binds.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
+        let root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
+            Ok(blob) => blob,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
+        };
+        // Made only once the pipeline is known not to be passed over
+        // (`super::blobs::pass_over`): its blob's name needs the serialized
+        // root signature alone.
+        // SAFETY: a root signature serialized by the host's own serializer.
+        let create_root = || match unsafe { host.device.CreateRootSignature::<ID3D12RootSignature>(0, &root_blob) } {
+            Ok(root) => Some(root),
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                None
+            }
+        };
+        let bound = |binds: Vec<Binds>| -> Option<Vec<Stage>> {
+            stages
+                .iter()
+                .zip(binds)
+                .map(|(&(shader, _, quad), b)| {
+                    let translated = translation(shader, quad)?;
+                    let t = &translated.host;
+                    Some(Stage {
+                        shader: shader.clone(),
+                        user_data: b.user_data,
+                        root_cbvs: b.root_cbvs,
+                        root_srvs: b.root_srvs,
+                        root_uavs: b.root_uavs,
+                        walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                        heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                        quad,
+                        plan: Plan::of(translated),
+                    })
+                })
+                .collect()
+        };
+        let dxil = |i: usize| -> &[u8] {
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(&[], |t| &t.host.dxil[..])
         };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
@@ -765,13 +799,15 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let root = create_root()?;
+            let bound = bound(binds)?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -835,12 +871,12 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            );
+            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            if super::blobs::pass_over("mesh", &name) {
+                return None;
+            }
+            let root = create_root()?;
+            let bound = bound(binds)?;
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -887,6 +923,18 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A pipeline with the geometry stage has a name of its own on
+        // disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+        };
+        let first_name = name(rect_gs.as_ref());
+        if super::blobs::pass_over("graphics", &first_name) {
+            return None;
+        }
+        let root = create_root()?;
+        let bound = bound(binds)?;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -919,22 +967,6 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::name(
-                "graphics",
-                &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-                &state,
-            ),
-        };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -952,7 +984,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &first_name);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
@@ -1238,21 +1270,13 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
-}
-
-fn root_signature(
-    device: &ID3D12Device,
+/// The serialized root signature of `params` and `samplers`: what the host
+/// creates it from, and part of a blob's name.
+fn serialize_root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1290,6 +1314,6 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
 }
