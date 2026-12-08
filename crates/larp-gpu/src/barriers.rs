@@ -835,6 +835,38 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// The kept entries with each value once, in the order of their first
+    /// appearance: the global barriers of one `Barrier` call take effect
+    /// together, so a second of the same four values orders nothing more.
+    /// (Title calls state one entry per buffer, many with the same values.)
+    fn merge_kept(&mut self) {
+        dedup_in_order(&mut self.kept);
+    }
+}
+
+/// `values` with each value once, in the order of first appearance.
+fn dedup_in_order<T: Copy + Eq + std::hash::Hash>(values: &mut Vec<T>) {
+    if values.len() < 2 {
+        return;
+    }
+    if values.len() <= 32 {
+        let mut write = 0;
+        for i in 0..values.len() {
+            let v = values[i];
+            if !values[..write].contains(&v) {
+                values[write] = v;
+                write += 1;
+            }
+        }
+        values.truncate(write);
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(values.len());
+        values.retain(|v| seen.insert(*v));
+    }
+}
+
+impl Read {
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -1097,6 +1129,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        read.merge_kept();
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
@@ -1708,5 +1741,41 @@ mod tests {
 
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn merged_globals_keep_each_value_once_in_order() {
+        let a = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] };
+        let mut r = Read::default();
+        for g in [a, a, b, a, FULL, b] {
+            r.take(g);
+        }
+        assert!(r.orders_indirect);
+        r.merge_kept();
+        assert_eq!(r.kept, vec![a, b, FULL]);
+        assert!(r.orders_indirect, "merging changes no entry's values, so not what the call orders");
+    }
+
+    #[test]
+    fn merged_globals_large_call() {
+        let distinct: Vec<Global> = (0..40u32)
+            .map(|i| Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, 1 << (i % 12)] })
+            .collect();
+        let mut kept: Vec<Global> = distinct.iter().chain(distinct.iter().rev()).copied().collect();
+        dedup_in_order(&mut kept);
+        let mut expected = Vec::new();
+        for g in &distinct {
+            if !expected.contains(g) {
+                expected.push(*g);
+            }
+        }
+        assert_eq!(kept, expected);
+        let mut one = vec![FULL];
+        dedup_in_order(&mut one);
+        assert_eq!(one, vec![FULL]);
+        let mut none: Vec<Global> = Vec::new();
+        dedup_in_order(&mut none);
+        assert!(none.is_empty());
     }
 }
