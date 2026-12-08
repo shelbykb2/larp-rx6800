@@ -1047,27 +1047,165 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// the locks a thread holds while a block's table is rewritten, one per
+/// block ([`rewrites`]); first binds that took their block's lock, those of
+/// them that found another thread rewriting the same block, those of these
+/// that waited inside another block's rewrite (a nested bind), and nested
+/// binds that would have waited in a cycle and went on without the lock.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GLOBAL_TABLE_REWRITES: rewrites::Rewrites = rewrites::Rewrites::new();
+static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The last token given to a thread that rewrites a block ([`rewrites`]).
+static GLOBAL_TABLE_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The slots ([`rewrites::slot`]) of the blocks whose rewrite this
+    /// thread is inside (a block's setter may bind another block).
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread's token in [`GLOBAL_TABLE_REWRITES`] (0: none yet).
+    static GLOBAL_TABLE_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// One lock per global block: a thread rewrites a block's table holding
+/// that block's lock alone, so threads at different blocks do not wait for
+/// each other, and two at the same block still do.
+///
+/// A block's setter may bind another block, so a thread may wait for a
+/// block while it holds one. Two threads that do so in opposite orders
+/// would wait for each other for ever; a wait that would close such a cycle
+/// is not made ([`Entered::Escaped`]), and that bind goes on without the
+/// lock, as the title's own does. The title cannot depend on such a cycle:
+/// a block's byte is set only after its setter returns, so setters that
+/// bind each other would recurse without end on one thread. Each thread
+/// that waits is listed with the slot it waits for, under the lock of the
+/// waiters, which is taken only by a bind that finds its block held: the
+/// last thread to join a cycle sees every other one listed.
+mod rewrites {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    /// Slots: a block below `SLOTS - 1` is its own; every block at or past
+    /// it shares the last, which then serialises those blocks alone.
+    pub(super) const SLOTS: usize = 64;
+
+    /// The slot of block `index`.
+    pub(super) fn slot(index: usize) -> usize {
+        index.min(SLOTS - 1)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Entered {
+        /// The slot was free and is the caller's.
+        Took,
+        /// The slot was another thread's; the caller waited and it is the
+        /// caller's now.
+        Waited,
+        /// The wait would have closed a cycle: the slot is not the caller's.
+        Escaped,
+    }
+
+    pub(super) struct Rewrites {
+        /// The token of the thread in each slot (0: free).
+        owner: [AtomicU64; SLOTS],
+        /// Threads inside [`Rewrites::enter`]'s wait, counted before each
+        /// one looks at its slot again: [`Rewrites::leave`] wakes them only
+        /// when there are some.
+        sleepers: AtomicU64,
+        /// The threads that wait, each with the slot it waits for.
+        waiting: Mutex<Vec<(u64, usize)>>,
+        freed: Condvar,
+    }
+
+    impl Rewrites {
+        pub(super) const fn new() -> Rewrites {
+            Rewrites {
+                owner: [const { AtomicU64::new(0) }; SLOTS],
+                sleepers: AtomicU64::new(0),
+                waiting: Mutex::new(Vec::new()),
+                freed: Condvar::new(),
+            }
+        }
+
+        fn waiters(&self) -> MutexGuard<'_, Vec<(u64, usize)>> {
+            self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Slot `slot` for thread `me` (a token other than 0, which holds no
+        /// slot `slot` already): taken, waited for, or not had
+        /// ([`Entered`]). The caller calls [`Rewrites::leave`] after
+        /// [`Entered::Took`] and [`Entered::Waited`].
+        pub(super) fn enter(&self, slot: usize, me: u64) -> Entered {
+            if self.owner[slot].compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                return Entered::Took;
+            }
+            let mut waiting = self.waiters();
+            // Counted before the slot is looked at again, and the slot let
+            // go before the count is read (`leave`): one of the two sees the
+            // other.
+            self.sleepers.fetch_add(1, Ordering::SeqCst);
+            let entered = loop {
+                if self.owner[slot].compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    break Entered::Waited;
+                }
+                if self.closes_cycle(&waiting, me, slot) {
+                    break Entered::Escaped;
+                }
+                waiting.push((me, slot));
+                waiting = self.freed.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                if let Some(at) = waiting.iter().position(|&w| w == (me, slot)) {
+                    waiting.swap_remove(at);
+                }
+            };
+            self.sleepers.fetch_sub(1, Ordering::SeqCst);
+            entered
+        }
+
+        /// Whether `me` waiting for `slot` closes a cycle: from the slot's
+        /// owner, through the slot each owner waits for, back to `me`. A
+        /// listed thread is inside its wait and cannot let a slot go while
+        /// the waiters' lock is held here, so the chain stands as it is
+        /// read; it ends at an owner that does not wait.
+        fn closes_cycle(&self, waiting: &[(u64, usize)], me: u64, slot: usize) -> bool {
+            let mut at = slot;
+            for _ in 0..=waiting.len() {
+                match self.owner[at].load(Ordering::SeqCst) {
+                    0 => return false,
+                    owner if owner == me => return true,
+                    owner => match waiting.iter().find(|w| w.0 == owner) {
+                        Some(&(_, next)) => at = next,
+                        None => return false,
+                    },
+                }
+            }
+            false
+        }
+
+        #[cfg(test)]
+        pub(super) fn waiting(&self) -> usize {
+            self.waiters().len()
+        }
+
+        /// Slot `slot`, which the caller holds, is let go.
+        pub(super) fn leave(&self, slot: usize) {
+            self.owner[slot].store(0, Ordering::SeqCst);
+            if self.sleepers.load(Ordering::SeqCst) != 0 {
+                drop(self.waiters());
+                self.freed.notify_all();
+            }
+        }
+    }
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
+/// one thread at a time in it per block while the block's byte says its
+/// table is not written this frame. The first thread rewrites the table and
+/// sets the byte; the others at that block wait, find the byte set and bind
+/// the address alone, so no thread rewrites a table that another already
+/// records draws from (`larp_game::hooks::GlobalTables`). A bind that finds
+/// the byte set takes no lock: the byte is set after the last entry is
+/// written. Both functions test and set the same byte and rewrite the same
+/// table, so they share the block's lock.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1075,7 +1213,10 @@ thread_local! {
 /// there. The console's card reads the entries when the lists run, after
 /// every rewrite; the layer reads them as each draw is recorded
 /// (`larp_gpu` `table_lists`), where a draw on one thread met another
-/// thread's rewrite and read that entry as null for one frame.
+/// thread's rewrite and read that entry as null for one frame. A draw
+/// reads only the tables of blocks its thread has bound, and takes no lock
+/// to read them, so what it needs is that nobody starts that block's
+/// rewrite once its bind returned: a lock per block.
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
@@ -1084,30 +1225,220 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let slot = rewrites::slot(index);
+    let held = GLOBAL_TABLE_HELD.get();
+    if written || held & 1 << slot != 0 {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
+    let me = match GLOBAL_TABLE_THREAD.get() {
+        0 => {
+            let me = GLOBAL_TABLE_THREADS.fetch_add(1, Ordering::Relaxed) + 1;
+            GLOBAL_TABLE_THREAD.set(me);
+            me
+        }
+        me => me,
+    };
+    match GLOBAL_TABLE_REWRITES.enter(slot, me) {
+        rewrites::Entered::Took => {}
+        rewrites::Entered::Waited => {
+            if held != 0 {
+                GLOBAL_TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            }
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
+                    "global tables: a frame's first bind found another thread rewriting the same block {waited} times so \
+                     far ({} of them inside another block's rewrite), of {} first binds",
+                    GLOBAL_TABLE_COUNTS[2].load(Ordering::Relaxed),
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
-    };
+        rewrites::Entered::Escaped => {
+            if GLOBAL_TABLE_COUNTS[3].fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    "global tables: two threads each inside a block's rewrite bound the other's block; block {index} was \
+                     rewritten without its lock (said once; counted)"
+                );
+            }
+            return original(context, block);
+        }
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HELD.set(held | 1 << slot);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(held);
+    GLOBAL_TABLE_HELD.set(held);
+    GLOBAL_TABLE_REWRITES.leave(slot);
     result
+}
+
+#[cfg(test)]
+mod rewrites_tests {
+    use super::rewrites::{Entered, Rewrites, SLOTS, slot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    /// Runs `f` on its own thread and fails the test if it has not
+    /// finished in ten seconds (a deadlock) rather than hanging.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("deadlocked")
+    }
+
+    #[test]
+    fn blocks_past_the_slots_share_the_last() {
+        assert_eq!(slot(0), 0);
+        assert_eq!(slot(61), 61);
+        assert_eq!(slot(SLOTS - 1), SLOTS - 1);
+        assert_eq!(slot(SLOTS + 5), SLOTS - 1);
+        assert_eq!(slot(u32::MAX as usize), SLOTS - 1);
+    }
+
+    #[test]
+    fn one_thread_per_block_and_none_lost() {
+        within(|| {
+            const THREADS: u64 = 8;
+            const BLOCKS: usize = 3;
+            const ROUNDS: usize = 2000;
+            let rewrites = Arc::new(Rewrites::new());
+            let inside: Arc<[AtomicUsize; BLOCKS]> = Arc::new([const { AtomicUsize::new(0) }; BLOCKS]);
+            let done: Arc<[AtomicUsize; BLOCKS]> = Arc::new([const { AtomicUsize::new(0) }; BLOCKS]);
+            let threads: Vec<_> = (1..=THREADS)
+                .map(|me| {
+                    let (rewrites, inside, done) = (rewrites.clone(), inside.clone(), done.clone());
+                    std::thread::spawn(move || {
+                        let mut waited = 0;
+                        for round in 0..ROUNDS {
+                            let block = (round + me as usize) % BLOCKS;
+                            let entered = rewrites.enter(block, me);
+                            assert_ne!(entered, Entered::Escaped, "no thread nests here");
+                            waited += usize::from(entered == Entered::Waited);
+                            assert_eq!(inside[block].fetch_add(1, Ordering::SeqCst), 0, "two threads in block {block}");
+                            for _ in 0..50 {
+                                std::hint::spin_loop();
+                            }
+                            done[block].fetch_add(1, Ordering::Relaxed);
+                            inside[block].fetch_sub(1, Ordering::SeqCst);
+                            rewrites.leave(block);
+                        }
+                        waited
+                    })
+                })
+                .collect();
+            let waited: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            let total: usize = done.iter().map(|d| d.load(Ordering::Relaxed)).sum();
+            assert_eq!(total, THREADS as usize * ROUNDS);
+            assert!(waited > 0, "threads at one block met at least once");
+        });
+    }
+
+    #[test]
+    fn different_blocks_do_not_wait_for_each_other() {
+        within(|| {
+            let rewrites = Arc::new(Rewrites::new());
+            let both_inside = Arc::new(Barrier::new(2));
+            let threads: Vec<_> = [(1u64, 4usize), (2, 9)]
+                .into_iter()
+                .map(|(me, block)| {
+                    let (rewrites, both_inside) = (rewrites.clone(), both_inside.clone());
+                    std::thread::spawn(move || {
+                        let entered = rewrites.enter(block, me);
+                        // Each waits here for the other, inside its own block.
+                        both_inside.wait();
+                        rewrites.leave(block);
+                        entered
+                    })
+                })
+                .collect();
+            for t in threads {
+                assert_eq!(t.join().unwrap(), Entered::Took);
+            }
+        });
+    }
+
+    #[test]
+    fn nested_binds_in_opposite_orders_do_not_deadlock() {
+        for _ in 0..200 {
+            let outcomes = within(|| {
+                let rewrites = Arc::new(Rewrites::new());
+                let outer_taken = Arc::new(Barrier::new(2));
+                let threads: Vec<_> = [(1u64, 1usize, 2usize), (2, 2, 1)]
+                    .into_iter()
+                    .map(|(me, outer, inner)| {
+                        let (rewrites, outer_taken) = (rewrites.clone(), outer_taken.clone());
+                        std::thread::spawn(move || {
+                            assert_eq!(rewrites.enter(outer, me), Entered::Took);
+                            outer_taken.wait();
+                            let entered = rewrites.enter(inner, me);
+                            if entered != Entered::Escaped {
+                                rewrites.leave(inner);
+                            }
+                            rewrites.leave(outer);
+                            entered
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(outcomes.iter().filter(|&&e| e == Entered::Escaped).count(), 1, "{outcomes:?}");
+            assert_eq!(outcomes.iter().filter(|&&e| e == Entered::Waited).count(), 1, "{outcomes:?}");
+        }
+    }
+
+    #[test]
+    fn a_cycle_of_three_is_broken_once() {
+        for _ in 0..100 {
+            let outcomes = within(|| {
+                let rewrites = Arc::new(Rewrites::new());
+                let outer_taken = Arc::new(Barrier::new(3));
+                let threads: Vec<_> = [(1u64, 10usize, 11usize), (2, 11, 12), (3, 12, 10)]
+                    .into_iter()
+                    .map(|(me, outer, inner)| {
+                        let (rewrites, outer_taken) = (rewrites.clone(), outer_taken.clone());
+                        std::thread::spawn(move || {
+                            assert_eq!(rewrites.enter(outer, me), Entered::Took);
+                            outer_taken.wait();
+                            let entered = rewrites.enter(inner, me);
+                            if entered != Entered::Escaped {
+                                rewrites.leave(inner);
+                            }
+                            rewrites.leave(outer);
+                            entered
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(outcomes.iter().filter(|&&e| e == Entered::Escaped).count(), 1, "{outcomes:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_wait_without_a_cycle_waits() {
+        within(|| {
+            let rewrites = Arc::new(Rewrites::new());
+            // Thread 2 rewrites block 7 and stays until thread 1 is waiting
+            // for it from inside block 3.
+            assert_eq!(rewrites.enter(7, 2), Entered::Took);
+            let r = rewrites.clone();
+            let nested = std::thread::spawn(move || {
+                assert_eq!(r.enter(3, 1), Entered::Took);
+                let entered = r.enter(7, 1);
+                r.leave(7);
+                r.leave(3);
+                entered
+            });
+            while rewrites.waiting() == 0 {
+                std::thread::yield_now();
+            }
+            rewrites.leave(7);
+            assert_eq!(nested.join().unwrap(), Entered::Waited);
+        });
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
