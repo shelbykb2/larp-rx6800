@@ -572,12 +572,21 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// Whether a change of `changes` (title ranges, `[start, end)`) meets the
+/// answer for `len` bytes at `address` (one byte for none).
+fn answer_met(address: u64, len: u64, changes: &[(u64, u64)]) -> bool {
+    let end = address.saturating_add(len.max(1));
+    changes.iter().any(|&(start, stop)| start < end && address < stop)
+}
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
 /// for an address is told, `crate::shadow`), in the frame it was given in.
-/// Emptied when the count moves or the frame changes (at the next ask), and
+/// When the count moves, the answers whose range a change told since meets
+/// go (all of them if the log of changes no longer reaches back); emptied
+/// when the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
 /// memory outside buffers from being let go once its list has run
@@ -598,6 +607,26 @@ impl Memo {
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
+        }
+    }
+
+    /// The answers that a change told after `self.seq` and up to `seq`
+    /// may have changed go: those whose range it meets.
+    fn forget_changed(&mut self, seq: u64) {
+        if self.filled == 0 {
+            return;
+        }
+        let Some(changes) = crate::descriptor::stage::changes_in(self.seq, seq) else {
+            self.clear();
+            return;
+        };
+        for slot in &mut self.slots {
+            if let Some((address, len, _)) = slot
+                && answer_met(*address, *len, &changes)
+            {
+                *slot = None;
+                self.filled -= 1;
+            }
         }
     }
 
@@ -634,11 +663,12 @@ impl Memo {
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if frame != self.frame {
             self.clear();
-            self.seq = seq;
-            self.frame = frame;
+        } else if seq != self.seq {
+            self.forget_changed(seq);
         }
+        (self.seq, self.frame) = (seq, frame);
         if self.slots.is_empty() {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
@@ -7513,6 +7543,21 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    #[test]
+    fn an_answer_goes_only_for_a_change_that_meets_it() {
+        let changes = [(0x1000, 0x2000), (0x8000, 0x8001)];
+        assert!(super::answer_met(0x1fff, 4, &changes));
+        assert!(super::answer_met(0xff0, 0x11, &changes));
+        assert!(!super::answer_met(0xff0, 0x10, &changes));
+        assert!(!super::answer_met(0x2000, 0x100, &changes));
+        assert!(super::answer_met(0x8000, 0, &changes));
+        assert!(!super::answer_met(0x7fff, 1, &changes));
+        assert!(!super::answer_met(0x3000, 0x100, &[]));
     }
 }
 
