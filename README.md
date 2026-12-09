@@ -1,10 +1,51 @@
-# larp-amd
+# larp-rx6800
 
-larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-amd** is a fork of it that runs well on **AMD Radeon** cards (RX 6000, RX 7000, RX 9000), and it works on NVIDIA and Intel too.
+larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-rx6800** is a personal fork of **[larp-amd](https://github.com/iceboerg00/larp-amd)** (release `amd-4.6.1`), tuned for one PC: a **Radeon RX 6800 16 GB** at **2560x1440**, with a Ryzen 9 7950X3D and 64 GB of RAM.
+
+It is built and tested on that PC only. For any other card, use larp-amd itself.
 
 **This repository contains no game files, code or assets.** You supply your own. larp-amd is not affiliated with or endorsed by any game developer or publisher.
 
-**[⬇ Download the latest release](https://github.com/iceboerg00/larp-amd/releases/latest)** — one zip, ready to run.
+This fork publishes no releases. Start from **[larp-amd's latest release](https://github.com/iceboerg00/larp-amd/releases/latest)** and replace `bin\larp.exe` with one built from here (see [Building from source](#building-from-source)).
+
+---
+
+## What this fork does differently
+
+Everything below is on top of larp-amd `amd-4.6.1`. Each switch is described in [docs/environment-variables.md](docs/environment-variables.md).
+
+**Picture size at 1440p**
+
+- `LARP_DISPLAY_SIZE=2560x1440` reports a 1440p display to the title, so its interface plane is no longer made at 3840x2160 and scaled down.
+- `LARP_PRESENT_SIZE=game` makes the swap chain and frame generation run at the title's own picture size instead of the largest plane the title presents.
+
+**Fewer calls and locks per frame**
+
+These come from a performance audit of the 4.6.1 build, kept in [docs/audit](docs/audit/2026-12-perf-and-spirv-audit.md).
+
+- Barriers: a legacy barrier array and the upscaler's moves are each recorded in one `Barrier` call, and identical global barriers within a title call are merged.
+- Draws: fixed-function state is sent only when it changes, a stage's table lists are reused where they already lie in scratch memory, and several per-draw lookups are answered once instead of every draw.
+- Locks: one lock per global block replaces the single global table lock, and announced heap bytes are copied outside the feed's lock.
+- Pipelines: a warm pipeline is passed over before its root signature is created, and the log says where the start-up hold's time went.
+- `LARP_JOIN_WRITE_GROUPS` (off by default, experimental) sends a submission without cutting it at value writes.
+
+**Shaders on AMD**
+
+- `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` are ported from upstream larp (`ca64b8f`): fewer registers in the AMD compiler for looped shaders. Both are part of the shader cache key, so the first start after switching builds the shaders again.
+
+**Ray tracing and card memory**
+
+- Ray-tracing guards from larp-amd pull request 873: each ray loop in 20 replacement shaders stops after 4,095 candidates, and indirect dispatches of the ray-traced lighting are clamped, so one bad record cannot hang the card.
+- `LARP_RESIDENCY_PRIORITY` (on by default) is upstream larp's tiered WDDM residency priorities (`6308c71`).
+- From upstream larp pull request 4684, still open there: card heaps are made resident again once memory use falls back under the system's budget. Untested here, since the RX 6800 has not gone over budget in a logged run.
+
+**Measuring**
+
+- `LARP_CARD_TIMES=1` also counts barriers, submissions, cross-queue waits and the record seqlock's sleeps.
+
+**State of testing**
+
+The picture-size, per-frame and shader changes have been played for hours on the RX 6800. The ray-tracing guards and residency changes have had about 80 minutes; that run measured about 1.5 ms a frame slower than the build before them, and whether they are the cause is not settled.
 
 ---
 
@@ -55,7 +96,7 @@ Every setting says what it does under it. Options that do nothing on your card a
 | "memory allocation of ... bytes failed" | Set Windows' page file to "System managed" (larp needs about 11 GB) |
 | RX 5000, Vega or GTX 10 cards | Not supported: mesh shaders are needed (RX 6000 / RTX 2000 or newer) |
 
-**Reporting a bug:** in the launcher press **"Zip logs for a report"** (your Windows user name is taken out) and attach the zip to an [issue](https://github.com/iceboerg00/larp-amd/issues), with your card, driver version, CPU, RAM and the console you play as.
+**Reporting a bug:** in the launcher press **"Zip logs for a report"** (your Windows user name is taken out) and attach the zip to an [issue](https://github.com/iceboerg00/larp-amd/issues) if it also happens on larp-amd itself, with your card, driver version, CPU, RAM and the console you play as.
 
 > ⚠️ **Never run commands or scripts posted in issue comments**, especially lines with `iex`, `irm` or `powershell`. Bot accounts post malware here disguised as fixes. Real fixes come in a release.
 
@@ -78,6 +119,7 @@ Copy `target\release\larp.exe` into the `bin\` folder of a release package. Ever
 - **[larp](https://github.com/larpcity/larp)** and the **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** fork this one builds on, with their contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors, the base of larp.
 - **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, button prompts, mouse camera) and **MrEikka/jaxe** (RX 6000 fixes).
+- **[larp-amd](https://github.com/iceboerg00/larp-amd)** by iceboerg00, which this fork is built on.
 - Everyone whose pull requests are in larp-amd: see the [contributors](https://github.com/iceboerg00/larp-amd/graphs/contributors) and each release's notes.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
