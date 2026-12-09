@@ -149,6 +149,9 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Set while the card's memory in use is over the system's budget; cleared when the heaps are made resident again.
+static OVER_SYSTEM_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -168,8 +171,23 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        if f.used > f.system {
+            if !OVER_SYSTEM_BUDGET.swap(true, Relaxed) {
+                tracing::info!(used_mb = f.used >> 20, system_mb = f.system >> 20, "card memory: in use over the system's budget");
+            }
+        } else if f.used.saturating_add(128 << 20) <= f.system && OVER_SYSTEM_BUDGET.swap(false, Relaxed) {
+            let restored = crate::host::host().map_or(0, |h| crate::heaps::repromote_card_heaps(&h.device));
+            tracing::info!(
+                restored,
+                used_mb = f.used >> 20,
+                system_mb = f.system >> 20,
+                "card memory: repromoted card heaps back to VRAM after pressure eased"
+            );
+        }
     }
     (l.figures, l.heaps)
 }

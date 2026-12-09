@@ -265,6 +265,28 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     }
 }
 
+/// Re-promotes live card-local buffer heaps back into VRAM after a temporary
+/// DXGI video-memory budget overflow eases.
+pub(crate) fn repromote_card_heaps(device: &ID3D12Device) -> usize {
+    let live: Vec<ID3D12Heap> = {
+        let pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter()
+            .flatten()
+            .map(|h| h.heap.clone())
+            .collect()
+    };
+    let mut restored = 0usize;
+    for heap in &live {
+        if crate::residency::make_resident(device, heap) {
+            restored += 1;
+        }
+        crate::residency::set_heap(device, heap, crate::residency::Priority::Critical);
+    }
+    restored
+}
+
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
 /// field the table of `IUnknown`'s three methods). Its bytes are counted in

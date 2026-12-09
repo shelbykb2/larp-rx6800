@@ -150,6 +150,20 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+/// Ensures an `ID3D12Heap` is resident in local video memory (used to recover
+/// after temporary VRAM pressure caused WDDM to evict hot card heaps).
+pub(crate) fn make_resident(device: &ID3D12Device, heap: &ID3D12Heap) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Ok(pageable) = heap.cast::<ID3D12Pageable>() else {
+        return false;
+    };
+    let objects = [Some(pageable)];
+    // SAFETY: `objects` is a valid 1-element array backed by a live pageable.
+    unsafe { device.MakeResident(&objects).is_ok() }
+}
+
 fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -206,7 +220,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, for_texture_flags, make_resident, set_heap, set_resource};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -327,5 +341,7 @@ mod tests {
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+
+        assert!(make_resident(&device, card_heap.as_ref().unwrap()), "make_resident should succeed on live card heap");
     }
 }

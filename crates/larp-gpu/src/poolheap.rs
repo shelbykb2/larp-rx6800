@@ -405,6 +405,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        let prio = if flags[n] == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES || flags[n] == D3D12_HEAP_FLAG_NONE {
+            crate::residency::Priority::Critical
+        } else {
+            crate::residency::Priority::Elevated
+        };
+        crate::residency::set_heap(&host.device, &heap, prio);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
