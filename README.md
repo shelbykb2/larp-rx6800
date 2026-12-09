@@ -6,7 +6,7 @@ It is built and tested on that PC only. For any other card, use larp-amd itself.
 
 **This repository contains no game files, code or assets.** You supply your own. larp-amd is not affiliated with or endorsed by any game developer or publisher.
 
-This fork publishes no releases. Start from **[larp-amd's latest release](https://github.com/iceboerg00/larp-amd/releases/latest)** and replace `bin\larp.exe` with one built from here (see [Building from source](#building-from-source)).
+**[⬇ Download the latest release](https://github.com/shelbykb2/larp-rx6800/releases/latest)**: `larp.exe` and 20 replacement shaders to unpack over a **[larp-amd 4.6.1 package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.6.1)**. It is not a full package on its own.
 
 ---
 
