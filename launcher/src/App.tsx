@@ -1,0 +1,346 @@
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { FolderOpen, X } from "lucide-react";
+import { AnimatePresence, motion, MotionConfig } from "motion/react";
+import { KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Backdrop } from "./components/Backdrop";
+import { ButtonEffects } from "./components/ButtonEffects";
+import { Dialog } from "./components/Dialog";
+import { TitleBar } from "./components/TitleBar";
+import { api, onStatus, Status, View } from "./lib/api";
+import { Changed, Choices, fromView, recommended, recommendedNote, SelectKey, settingsFor, sync, toSave } from "./lib/choices";
+import { About } from "./screens/About";
+import { Controls } from "./screens/Controls";
+import { Graphics } from "./screens/Graphics";
+import { Home } from "./screens/Home";
+import { Problems } from "./screens/Problems";
+
+const TABS = ["Home", "Graphics", "Controls", "Problems", "About"] as const;
+type Tab = (typeof TABS)[number];
+
+type Notice = { text: string; error?: boolean; logs?: boolean };
+
+const SAVE_DELAY_MS = 350;
+const SYNCED: Partial<Record<SelectKey, Changed>> = { upscaler: "upscaler", framegen: "framegen", mouse: "mouse" };
+const BINDING_ERROR = /not a key|binding/i;
+
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+};
+
+export default function App() {
+  const [view, setView] = useState<View | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [choices, setChoices] = useState<Choices | null>(null);
+  const [tab, setTab] = useState<Tab>("Home");
+  const [status, setStatus] = useState<Status>({ state: "idle", message: "" });
+  const [starting, setStarting] = useState(false);
+  const [fgNote, setFgNote] = useState("");
+  const [recommendText, setRecommendText] = useState("");
+  const [browseError, setBrowseError] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [importPath, setImportPath] = useState<string | null>(null);
+
+  const viewRef = useRef<View | null>(null);
+  viewRef.current = view;
+  const pending = useRef<Choices | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  /** Takes the files' state as the choices: on load, after an import and after the game ran (F10 may have changed settings.ini). */
+  const adopt = useCallback((v: View) => {
+    setView(v);
+    let c = fromView(v);
+    if (v.firstRun) {
+      c = recommended(v, c);
+      setRecommendText(recommendedNote(v, c));
+      setFgNote("");
+    } else {
+      const synced = sync(c, "start", v);
+      c = synced.choices;
+      setFgNote(synced.note);
+    }
+    setChoices(c);
+  }, []);
+
+  const flush = useCallback(async () => {
+    window.clearTimeout(timer.current);
+    const c = pending.current;
+    const v = viewRef.current;
+    pending.current = null;
+    if (!c || !v) return "";
+    try {
+      setView(await api.save(toSave(c, v)));
+      setSaveError("");
+      return "";
+    } catch (e) {
+      setSaveError(String(e));
+      return String(e);
+    }
+  }, []);
+
+  const change = useCallback(
+    (next: Choices) => {
+      setChoices(next);
+      pending.current = next;
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => void flush(), SAVE_DELAY_MS);
+    },
+    [flush],
+  );
+
+  useEffect(() => {
+    api
+      .state()
+      .then((v) => {
+        adopt(v);
+        if (v.running) setStatus({ state: "running", message: "" });
+      })
+      .catch((e) => setLoadError(String(e)));
+    const off = onStatus((s) => {
+      setStatus(s);
+      if (s.state === "running") return;
+      setStarting(false);
+      if (s.state === "error") setNotice({ text: s.message, error: true, logs: true });
+      api.state().then(adopt).catch(() => undefined);
+    });
+    const block = (e: MouseEvent) => e.preventDefault();
+    document.addEventListener("contextmenu", block, true);
+    return () => {
+      void off.then((f) => f());
+      document.removeEventListener("contextmenu", block, true);
+    };
+  }, [adopt]);
+
+  useEffect(() => {
+    if (!notice || notice.error) return;
+    const t = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  const settings = useMemo(() => (view && choices ? settingsFor(view, choices) : null), [view, choices]);
+  const locked = status.state === "running" || starting;
+
+  const set = (key: SelectKey, value: string) => {
+    if (!choices || !view) return;
+    const next = { ...choices, [key]: value };
+    const trigger = SYNCED[key];
+    if (trigger) {
+      const synced = sync(next, trigger, view);
+      setFgNote(synced.note);
+      change(synced.choices);
+    } else change(next);
+  };
+
+  const fail = (e: unknown) => setNotice({ text: String(e), error: true });
+
+  const start = async () => {
+    if (!view || !choices) return;
+    setStarting(true);
+    setNotice(null);
+    pending.current = choices;
+    const error = await flush();
+    if (error) {
+      setStarting(false);
+      setNotice({ text: `Not started: the settings could not be saved: ${error}`, error: true });
+      return;
+    }
+    try {
+      await api.start();
+      const v = await api.state();
+      setView(v);
+      if (v.running) setStatus((s) => (s.state === "running" ? s : { state: "running", message: "" }));
+    } catch (e) {
+      setNotice({ text: String(e), error: true, logs: true });
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const browse = async () => {
+    setBrowseError("");
+    const dir = await open({ directory: true, title: "The game's folder: the one with game_scarlett_master.exe" });
+    if (typeof dir !== "string") return;
+    try {
+      setView(await api.setGameDir(dir));
+    } catch (e) {
+      setBrowseError(String(e));
+    }
+  };
+
+  const recommend = () => {
+    if (!view || !choices) return;
+    const c = recommended(view, choices);
+    setFgNote("");
+    setRecommendText(recommendedNote(view, c));
+    change(c);
+  };
+
+  const exportSettings = async () => {
+    if (!choices) return;
+    pending.current = choices;
+    const error = await flush();
+    if (error) return setNotice({ text: `Not exported: the settings could not be saved: ${error}`, error: true });
+    const path = await save({ defaultPath: `larp-rx6800-settings-${today()}.zip`, filters: [{ name: "larp-rx6800 settings", extensions: ["zip"] }] });
+    if (!path) return;
+    try {
+      await api.exportSettings(path);
+      setNotice({ text: `Settings saved to: ${path}` });
+    } catch (e) {
+      setNotice({ text: `Not exported: ${String(e)}`, error: true });
+    }
+  };
+
+  const pickImport = async () => {
+    const path = await open({ multiple: false, filters: [{ name: "larp-rx6800 settings", extensions: ["zip"] }] });
+    if (typeof path === "string") setImportPath(path);
+  };
+
+  const confirmImport = async () => {
+    const path = importPath;
+    setImportPath(null);
+    if (!path) return;
+    window.clearTimeout(timer.current);
+    pending.current = null;
+    try {
+      adopt(await api.importSettings(path));
+      setNotice({ text: "Settings imported." });
+    } catch (e) {
+      setNotice({ text: `Not imported: ${String(e)}`, error: true });
+    }
+  };
+
+  const openLogs = () => void api.openFolder("logs").catch(fail);
+
+  const zipLogs = async () => {
+    try {
+      const path = await api.zipLogs();
+      setNotice({ text: `Logs zipped: ${path}` });
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const onTabKey = (e: KeyboardEvent<HTMLButtonElement>, i: number) => {
+    const to = e.key === "ArrowRight" ? (i + 1) % TABS.length : e.key === "ArrowLeft" ? (i - 1 + TABS.length) % TABS.length : e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : -1;
+    if (to < 0) return;
+    e.preventDefault();
+    setTab(TABS[to]);
+    tabRefs.current[to]?.focus();
+  };
+
+  const props = view && choices && settings ? { view, choices, settings, set, change, locked } : null;
+  const bindingError = BINDING_ERROR.test(saveError) ? saveError : "";
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="app">
+        <Backdrop />
+        <ButtonEffects />
+        <TitleBar />
+        <nav className="tabbar" role="tablist" aria-label="Launcher sections">
+          {TABS.map((t, i) => (
+            <button
+              key={t}
+              ref={(el) => {
+                tabRefs.current[i] = el;
+              }}
+              id={`tab-${t}`}
+              role="tab"
+              type="button"
+              aria-selected={tab === t}
+              aria-controls="tab-panel"
+              tabIndex={tab === t ? 0 : -1}
+              onClick={() => setTab(t)}
+              onKeyDown={(e) => onTabKey(e, i)}
+            >
+              {t}
+              {tab === t && <motion.i className="tab-mark" layoutId="tab-mark" transition={{ duration: 0.18 }} />}
+            </button>
+          ))}
+          {locked && <span className="tab-status">{starting ? "Starting" : "Game running: settings locked"}</span>}
+        </nav>
+
+        <main id="tab-panel" role="tabpanel" aria-labelledby={`tab-${tab}`} className="stage">
+          {(notice || (saveError && !bindingError)) && (
+            <div className={`app-notice ${notice?.error || (!notice && saveError) ? "error" : ""}`} role={notice?.error || saveError ? "alert" : "status"}>
+              <span>{notice ? notice.text : `Settings not saved: ${saveError}`}</span>
+              <div className="button-row">
+                {(notice?.logs ?? false) && (
+                  <button type="button" className="secondary-button" onClick={openLogs}>
+                    <FolderOpen size={14} aria-hidden="true" /> Open logs folder
+                  </button>
+                )}
+                {notice && (
+                  <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setNotice(null)}>
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {loadError && (
+            <div className="page">
+              <p className="inline-notice error" role="alert">
+                The launcher could not read the package folder: {loadError}
+              </p>
+            </div>
+          )}
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div key={tab} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
+              {props &&
+                (tab === "Home" ? (
+                  <Home
+                    {...props}
+                    status={status}
+                    starting={starting}
+                    recommendNote={recommendText}
+                    browseError={browseError}
+                    actions={{
+                      start: () => void start(),
+                      stop: () => void api.stop().catch(fail),
+                      browse: () => void browse(),
+                      recommend,
+                      exportSettings: () => void exportSettings(),
+                      importSettings: () => void pickImport(),
+                      openLogs,
+                      zipLogs: () => void zipLogs(),
+                    }}
+                  />
+                ) : tab === "Graphics" ? (
+                  <Graphics {...props} note={fgNote} />
+                ) : tab === "Controls" ? (
+                  <Controls {...props} bindingError={bindingError} />
+                ) : tab === "Problems" ? (
+                  <Problems {...props} />
+                ) : (
+                  <About view={props.view} />
+                ))}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+
+        {importPath && (
+          <Dialog title="Import settings" onClose={() => setImportPath(null)}>
+            <div className="dialog-body">
+              <p>Replace your settings with the files of this zip?</p>
+              <p className="muted">
+                <code>{importPath}</code>
+              </p>
+              <p className="muted">A copy of your current settings is kept in the package folder.</p>
+              <div className="button-row">
+                <button type="button" className="primary-button" onClick={() => void confirmImport()}>
+                  Replace my settings
+                </button>
+                <button type="button" className="secondary-button" onClick={() => setImportPath(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </Dialog>
+        )}
+      </div>
+    </MotionConfig>
+  );
+}

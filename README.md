@@ -71,6 +71,8 @@ Laptops and PCs with a CPU's built-in graphics: in **Windows Settings → System
 
 ## The launcher
 
+This fork also has a newer launcher window with the same settings in a darker look: see [launcher/](launcher/README.md). The table below describes `launcher.cmd`; the new one has the same tabs, with Start called Home.
+
 | Tab | What is there |
 |---|---|
 | **Start** | Folder with your files, recommended settings for your PC, console, language |
