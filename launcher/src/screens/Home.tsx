@@ -1,0 +1,172 @@
+import { Download, FileArchive, FolderOpen, FolderSearch, Play, Square, Upload, Wand2 } from "lucide-react";
+import { Choice, Section, Toggle } from "../components/Controls";
+import { GlowCard } from "../components/GlowCard";
+import type { Status } from "../lib/api";
+import { noMeshShaders, RECOMMEND_NOTE, summary } from "../lib/choices";
+import type { SettingsProps } from "./props";
+
+export type HomeActions = {
+  start: () => void;
+  stop: () => void;
+  browse: () => void;
+  recommend: () => void;
+  exportSettings: () => void;
+  importSettings: () => void;
+  openLogs: () => void;
+  zipLogs: () => void;
+};
+
+export function Home({
+  view,
+  choices,
+  settings: s,
+  set,
+  change,
+  locked,
+  status,
+  starting,
+  recommendNote,
+  browseError,
+  actions,
+}: SettingsProps & { status: Status; starting: boolean; recommendNote: string; browseError: string; actions: HomeActions }) {
+  const running = status.state === "running";
+  const card = view.card;
+  const title = running ? "Running" : starting ? "Starting" : !view.gameFound ? "Choose the game's folder" : "Ready to play";
+  const line = running
+    ? status.message || "The game is running."
+    : starting
+      ? "Saving the settings and starting the game."
+      : !view.packageOk
+        ? "The launcher is not in the larp package folder."
+        : !view.gameFound
+          ? "Press Browse below and pick the folder with game_scarlett_master.exe."
+          : "Changes save as you make them.";
+
+  const cardText = card
+    ? `Graphics card: ${card.name}${card.vramGb ? `, ${card.vramGb} GB video memory` : ""}${card.driver ? ` (driver ${card.driver})` : ""}`
+    : "Graphics card: unknown";
+  const lowMemory = view.ramGb > 0 && view.ramGb <= 24 && view.commitGb < 48;
+
+  return (
+    <div className="page">
+      {!view.packageOk && (
+        <div className="inline-notice error" role="alert">
+          <span>
+            This launcher must sit in the larp package folder, next to bin\launch.ps1 and bin\larp.exe. Move it there and start it again. It is now in:{" "}
+            <code>{view.root}</code>
+          </span>
+        </div>
+      )}
+
+      <GlowCard className="hero">
+        <div className="hero-body">
+          <div>
+            <span className="section-label">{running ? "In game" : "larp-rx6800"}</span>
+            <h1 className="hero-title">{title}</h1>
+            <p className="hero-line" role="status">
+              {line}
+            </p>
+          </div>
+          {running ? (
+            <button type="button" className="start-button stop" onClick={actions.stop}>
+              <Square size={16} fill="currentColor" aria-hidden="true" /> Stop
+            </button>
+          ) : (
+            <button type="button" className="start-button" disabled={!view.packageOk || !view.gameFound || starting} onClick={actions.start}>
+              <Play size={18} fill="currentColor" aria-hidden="true" /> {starting ? "Starting" : "Start"}
+            </button>
+          )}
+        </div>
+        <p className="hero-summary">{summary(choices)}</p>
+      </GlowCard>
+
+      <Section title="This PC">
+        <p className="card-line">{cardText}</p>
+        {card && noMeshShaders(card.name) && (
+          <p className="inline-notice error">
+            {card.name} has no mesh shaders, which the game needs to draw its world: only the sky and the HUD would show. An RX 6000 / RTX 2000 or newer card is
+            needed.
+          </p>
+        )}
+        {lowMemory && (
+          <p className="inline-notice">
+            This PC has {view.ramGb} GB RAM and {view.commitGb} GB with the page file. larp needs about 11 GB: set Windows' page file to "System managed" (or 32
+            GB) or it can run out of memory.
+          </p>
+        )}
+      </Section>
+
+      <fieldset className="lock" disabled={locked}>
+        <Section title="The game's folder">
+          <div className="folder-row">
+            <input className="text-input" readOnly value={view.gameDir ?? ""} aria-label="The game's folder" placeholder="Not chosen yet" />
+            <button type="button" className="secondary-button" onClick={actions.browse}>
+              <FolderSearch size={14} aria-hidden="true" /> Browse...
+            </button>
+          </div>
+          <p className={`folder-state ${view.gameFound ? "ok" : "bad"}`}>
+            {view.gameFound
+              ? "Found: game_scarlett_master.exe is in this folder."
+              : "Not chosen yet: press Browse and pick the folder with game_scarlett_master.exe."}
+          </p>
+          {browseError && (
+            <p className="inline-notice error" role="alert">
+              {browseError}
+            </p>
+          )}
+        </Section>
+
+        <Section title="Settings for this PC">
+          <div className="recommend">
+            <button type="button" className="primary-button" onClick={actions.recommend}>
+              <Wand2 size={14} aria-hidden="true" /> Use the recommended settings for this PC
+            </button>
+            <p className={recommendNote ? "recommend-note done" : "recommend-note"} role="status">
+              {recommendNote || RECOMMEND_NOTE}
+            </p>
+          </div>
+          <Choice setting={s.console} value={choices.console} onChange={(v) => set("console", v)} />
+          <Toggle label="Play the intro video" hint="The game's opening video at each start." checked={choices.intro} onChange={(v) => change({ ...choices, intro: v })} />
+          <Choice setting={s.language} value={choices.language} onChange={(v) => set("language", v)} />
+        </Section>
+      </fieldset>
+
+      <Section title="Start">
+        <p className="body-text">
+          Press Start. The first start after an update builds the shaders once, which takes a while; later starts take seconds. In the game: F10 opens the
+          graphics settings (the same as the Graphics tab), F9 shows the frame rate and memory use.
+        </p>
+        <p className="body-text">
+          Something goes wrong? Open the Problems tab: each fix there says which symptom it is for. For a bug report press "Zip logs for a report" and attach
+          the zip.
+        </p>
+      </Section>
+
+      <Section
+        title="Your settings in one file"
+        description="Export saves every setting in a zip: the launcher's, options.ini, your keys and the game's settings (F10). Import puts such a zip back, on this PC or another (no saves, no game folder). A copy of the settings before an import is kept in the package folder."
+      >
+        <div className="button-row">
+          <button type="button" className="secondary-button" onClick={actions.exportSettings}>
+            <Download size={14} aria-hidden="true" /> Export settings...
+          </button>
+          <button type="button" className="secondary-button" disabled={locked} onClick={actions.importSettings}>
+            <Upload size={14} aria-hidden="true" /> Import settings...
+          </button>
+        </div>
+      </Section>
+
+      <Section title="Logs">
+        <div className="button-row">
+          <button type="button" className="secondary-button" onClick={actions.openLogs}>
+            <FolderOpen size={14} aria-hidden="true" /> Open logs folder
+          </button>
+          <button type="button" className="secondary-button" onClick={actions.zipLogs}>
+            <FileArchive size={14} aria-hidden="true" /> Zip logs for a report
+          </button>
+        </div>
+        <p className="body-text muted">Puts the logs and settings in one zip (your Windows user name taken out) to attach to an issue.</p>
+      </Section>
+    </div>
+  );
+}
