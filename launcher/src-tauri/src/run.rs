@@ -1,16 +1,28 @@
 //! Starts the game through `bin\launch.ps1` and follows it until it ends.
 
+use crate::shaders::{self, Outcome, PRELOAD_ENV};
 use crate::zips::scrub;
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STDERR_KEPT: usize = 40;
+const BUILD_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub finished: u64,
+    pub total: u64,
+    pub eta_seconds: Option<u64>,
+}
 
 /// The `status` event.
 #[derive(Clone, Serialize)]
@@ -18,18 +30,69 @@ const STDERR_KEPT: usize = 40;
 pub struct Status {
     pub state: &'static str,
     pub message: String,
+    /// The status is the shader build's, not the game's.
+    pub build: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
 }
 
-/// The running launch.ps1, if any.
+impl Status {
+    fn game(state: &'static str, message: String) -> Self {
+        Status { state, message, build: false, progress: None }
+    }
+
+    fn build(state: &'static str, message: String, progress: Option<Progress>) -> Self {
+        Status { state, message, build: true, progress }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Active {
+    Game(u32),
+    Build(u32),
+    Clearing,
+}
+
+/// What the package is busy with: the game, a shader build or clearing the cache, one at a time.
 #[derive(Default)]
 pub struct Runner {
-    pid: Mutex<Option<u32>>,
+    active: Mutex<Option<Active>>,
     stopping: AtomicBool,
 }
 
 impl Runner {
+    /// The game is running (not a shader build).
     pub fn running(&self) -> bool {
-        self.pid.lock().unwrap().is_some()
+        matches!(*self.active.lock().unwrap(), Some(Active::Game(_)))
+    }
+
+    pub fn building(&self) -> bool {
+        matches!(*self.active.lock().unwrap(), Some(Active::Build(_)))
+    }
+
+    /// Holds the runner busy until the returned guard is dropped.
+    pub fn claim_clearing(self: &Arc<Self>) -> Result<ClearingGuard, String> {
+        let mut active = self.active.lock().unwrap();
+        idle(&active)?;
+        *active = Some(Active::Clearing);
+        Ok(ClearingGuard(self.clone()))
+    }
+}
+
+pub struct ClearingGuard(Arc<Runner>);
+
+impl Drop for ClearingGuard {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() = None;
+    }
+}
+
+fn idle(active: &Option<Active>) -> Result<(), String> {
+    match active {
+        None => Ok(()),
+        Some(Active::Game(_)) => Err("The game is already running.".into()),
+        Some(Active::Build(_)) => Err("Shaders are being built: stop that first.".into()),
+        Some(Active::Clearing) => Err("The shader cache is being cleared.".into()),
     }
 }
 
@@ -42,30 +105,36 @@ fn each_line(from: impl Read, mut f: impl FnMut(String)) {
     }
 }
 
-/// The message for a launch that failed: PowerShell prints a thrown message first, then
-/// `At <script>:<line> char:<n>` and `+ ...` lines, which say nothing to a player.
-pub fn failure(code: Option<i32>, stderr: &[String]) -> String {
+fn said(stderr: &[String]) -> String {
     let said: Vec<&str> = stderr
         .iter()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('+') && !(l.starts_with("At ") && l.contains(" char:")))
         .collect();
     let tail = said[said.len().saturating_sub(3)..].join(" ");
-    let code = code.map_or("unknown".to_string(), |c| c.to_string());
-    let said = if tail.is_empty() { String::new() } else { format!(": {}", tail.trim_end_matches('.')) };
-    format!("The game ended with exit code {code}{said}. See logs\\play.log for details.")
+    if tail.is_empty() { String::new() } else { format!(": {}", tail.trim_end_matches('.')) }
 }
 
-/// Spawns launch.ps1 and reports through `emit` until it ends. The caller has checked the
-/// package and the game folder.
-pub fn start<E>(emit: E, root: &Path, runner: Arc<Runner>, console: &str, intro: bool) -> Result<(), String>
-where
-    E: Fn(Status) + Send + 'static,
-{
-    let mut pid = runner.pid.lock().unwrap();
-    if pid.is_some() {
-        return Err("The game is already running.".into());
+/// The message for a launch that failed: PowerShell prints a thrown message first, then
+/// `At <script>:<line> char:<n>` and `+ ...` lines, which say nothing to a player.
+pub fn failure(code: Option<i32>, stderr: &[String]) -> String {
+    let code = code.map_or("unknown".to_string(), |c| c.to_string());
+    format!("The game ended with exit code {code}{}. See logs\\play.log for details.", said(stderr))
+}
+
+/// The message for a build that ended without a `preload:` line saying how.
+pub fn build_failure(code: Option<i32>, stderr: &[String]) -> String {
+    let log = shaders::BUILD_LOG;
+    match code {
+        Some(0) => format!("The shader build ended without saying it was done. See logs\\{log} for details."),
+        code => {
+            let code = code.map_or("unknown".to_string(), |c| c.to_string());
+            format!("The shader build ended with exit code {code}{}. See logs\\{log} for details.", said(stderr))
+        }
     }
+}
+
+fn launch_command(root: &Path, console: &str, intro: bool) -> Command {
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(root.join("bin").join("launch.ps1"));
     if console == "s" {
@@ -75,18 +144,12 @@ where
         cmd.arg("-Intro");
     }
     cmd.current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
-    let child = cmd.spawn().map_err(|e| format!("Could not start PowerShell: {e}"))?;
-    *pid = Some(child.id());
-    runner.stopping.store(false, Ordering::SeqCst);
-    drop(pid);
-    emit(Status { state: "running", message: "Starting the game".into() });
-    std::thread::spawn(move || watch(emit, runner, child));
-    Ok(())
+    cmd
 }
 
-fn watch(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child) {
+fn keep_stderr(child: &mut Child) -> JoinHandle<Vec<String>> {
     let stderr = child.stderr.take();
-    let errors = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut kept: Vec<String> = Vec::new();
         if let Some(stderr) = stderr {
             each_line(stderr, |line| {
@@ -97,13 +160,34 @@ fn watch(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child) {
             });
         }
         kept
-    });
+    })
+}
+
+/// Spawns launch.ps1 and reports through `emit` until it ends. The caller has checked the
+/// package and the game folder.
+pub fn start<E>(emit: E, root: &Path, runner: Arc<Runner>, console: &str, intro: bool) -> Result<(), String>
+where
+    E: Fn(Status) + Send + 'static,
+{
+    let mut active = runner.active.lock().unwrap();
+    idle(&active)?;
+    let child = launch_command(root, console, intro).spawn().map_err(|e| format!("Could not start PowerShell: {e}"))?;
+    *active = Some(Active::Game(child.id()));
+    runner.stopping.store(false, Ordering::SeqCst);
+    drop(active);
+    emit(Status::game("running", "Starting the game".into()));
+    std::thread::spawn(move || watch(emit, runner, child));
+    Ok(())
+}
+
+fn watch(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child) {
+    let errors = keep_stderr(&mut child);
     if let Some(stdout) = child.stdout.take() {
-        each_line(stdout, |line| emit(Status { state: "running", message: scrub(line.trim()) }));
+        each_line(stdout, |line| emit(Status::game("running", scrub(line.trim()))));
     }
     let status = child.wait();
     let errors = errors.join().unwrap_or_default();
-    *runner.pid.lock().unwrap() = None;
+    *runner.active.lock().unwrap() = None;
     let (state, message) = if runner.stopping.swap(false, Ordering::SeqCst) {
         ("idle", "Stopped".to_string())
     } else {
@@ -113,14 +197,111 @@ fn watch(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child) {
             Err(e) => ("error", format!("Lost track of the game: {e}")),
         }
     };
-    emit(Status { state, message });
+    emit(Status::game(state, message));
 }
 
-/// Ends launch.ps1 and everything it started.
+/// Runs launch.ps1 with `RX6800_PRELOAD=1`, so larp.exe builds the listed shaders and pipelines
+/// without starting the game, following its `preload:` lines in logs\play.log. The earlier
+/// play.log is kept and the build's ends up in logs\shader-build.log.
+pub fn build<E>(emit: E, root: &Path, runner: Arc<Runner>, console: &str, intro: bool) -> Result<(), String>
+where
+    E: Fn(Status) + Send + 'static,
+{
+    let mut active = runner.active.lock().unwrap();
+    idle(&active)?;
+    let logs = root.join("logs");
+    shaders::set_aside(&logs).map_err(|e| scrub(&e))?;
+    let mut cmd = launch_command(root, console, intro);
+    cmd.env(PRELOAD_ENV, "1");
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = shaders::restore(&logs);
+            return Err(format!("Could not start PowerShell: {e}"));
+        }
+    };
+    *active = Some(Active::Build(child.id()));
+    runner.stopping.store(false, Ordering::SeqCst);
+    drop(active);
+    emit(Status::build("building", "Building shaders".into(), None));
+    std::thread::spawn(move || watch_build(emit, runner, child, logs));
+    Ok(())
+}
+
+fn watch_build(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child, logs: PathBuf) {
+    let errors = keep_stderr(&mut child);
+    let stdout = child.stdout.take();
+    let drain = std::thread::spawn(move || {
+        if let Some(stdout) = stdout {
+            each_line(stdout, |_| {});
+        }
+    });
+    let play = logs.join(shaders::PLAY_LOG);
+    let mut follower = shaders::Follower::default();
+    let mut outcome = Outcome::default();
+    let mut shown = None;
+    let status = loop {
+        let now = Instant::now();
+        for line in follower.poll(&play) {
+            outcome.take(&line, now);
+        }
+        if let Some((finished, total)) = outcome.progress {
+            let progress = Progress { finished, total, eta_seconds: outcome.eta(now) };
+            if shown != Some((finished, total, progress.eta_seconds)) {
+                shown = Some((finished, total, progress.eta_seconds));
+                emit(Status::build("building", "Building shaders".into(), Some(progress)));
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) => std::thread::sleep(BUILD_POLL),
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = drain.join();
+    let errors = errors.join().unwrap_or_default();
+    let now = Instant::now();
+    for line in follower.poll(&play) {
+        outcome.take(&line, now);
+    }
+    outcome.take(&follower.rest(), now);
+    let restored = shaders::restore(&logs);
+    let stopped = runner.stopping.swap(false, Ordering::SeqCst);
+    let (state, mut message) = match (outcome.end.as_ref().and_then(shaders::end_message), stopped, status) {
+        (Some(end), _, _) => end,
+        (None, true, _) => ("idle", "Stopped. The shaders built so far are kept: Build shaders goes on from there.".to_string()),
+        (None, false, Ok(s)) => ("error", build_failure(s.code(), &errors)),
+        (None, false, Err(e)) => ("error", format!("Lost track of the shader build: {e}")),
+    };
+    if let Err(e) = restored {
+        message = format!("{message} The earlier play.log could not be put back ({e}); the launcher tries again at its next build or start.");
+    }
+    *runner.active.lock().unwrap() = None;
+    emit(Status::build(state, scrub(&message), None));
+}
+
+/// Ends launch.ps1 and everything it started: the game or a shader build.
 pub fn stop(runner: &Runner) {
-    let Some(pid) = *runner.pid.lock().unwrap() else { return };
+    let pid = match *runner.active.lock().unwrap() {
+        Some(Active::Game(pid) | Active::Build(pid)) => pid,
+        _ => return,
+    };
     runner.stopping.store(true, Ordering::SeqCst);
     let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(CREATE_NO_WINDOW).status();
+}
+
+/// Stops a shader build and waits until its watcher has put play.log back, at most `limit`.
+/// For the launcher's exit: a build left running would keep the graphics card busy with no
+/// window to stop it.
+pub fn stop_build_and_wait(runner: &Runner, limit: Duration) {
+    if !runner.building() {
+        return;
+    }
+    stop(runner);
+    let started = Instant::now();
+    while runner.building() && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +377,111 @@ mod tests {
         let last = got.last().unwrap();
         assert_eq!(last.state, "error");
         assert_eq!(last.message, "The game ended with exit code 1: options.ini: frame_rate is default, 30, 40 or 60, not 99. See logs\\play.log for details.");
+    }
+
+    fn build_stub(name: &str, script: &str, play_log: Option<&str>) -> (PathBuf, mpsc::Receiver<Status>, Arc<Runner>) {
+        let root = temp_root(name);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("bin").join("launch.ps1"), script).unwrap();
+        if let Some(text) = play_log {
+            std::fs::write(root.join("logs").join("play.log"), text).unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let runner = Arc::new(Runner::default());
+        build(move |s| tx.send(s).unwrap(), &root, runner.clone(), "s", false).unwrap();
+        (root, rx, runner)
+    }
+
+    fn until_end(rx: &mpsc::Receiver<Status>) -> Vec<Status> {
+        let mut got = Vec::new();
+        while let Ok(s) = rx.recv_timeout(Duration::from_secs(60)) {
+            let last = s.state != "building";
+            got.push(s);
+            if last {
+                break;
+            }
+        }
+        got
+    }
+
+    const PRELOAD_STUB: &str = "param([switch]$Intro, [switch]$SeriesS)\r\n\
+        if ($env:RX6800_PRELOAD -ne '1' -or -not $SeriesS) { exit 3 }\r\n\
+        $log = Join-Path $PSScriptRoot '..\\logs\\play.log'\r\n\
+        Set-Content -Path $log -Value 'larp run'\r\n\
+        foreach ($n in 1..3) { Start-Sleep -Milliseconds 300; Add-Content -Path $log -Value \"preload: $n of 4\" }\r\n";
+
+    #[test]
+    fn a_build_reports_progress_and_keeps_the_play_log() {
+        let script = format!("{PRELOAD_STUB}Add-Content -Path $log -Value 'preload: done, 3 compiled, 1 reused, 2.2 s'\r\nexit 0\r\n");
+        let (root, rx, runner) = build_stub("build", &script, Some("the last game\r\n"));
+        assert!(runner.building() && !runner.running());
+        assert!(start(|_| {}, &root, runner.clone(), "x", false).is_err());
+        let got = until_end(&rx);
+        assert!(got.iter().all(|s| s.build));
+        let seen: Vec<(u64, u64)> = got.iter().filter_map(|s| s.progress.map(|p| (p.finished, p.total))).collect();
+        assert!(seen.contains(&(3, 4)), "{seen:?}");
+        let last = got.last().unwrap();
+        assert_eq!((last.state, last.message.as_str()), ("idle", "Shaders are built (3 built, 1 already there, 2 s)."));
+        assert!(!runner.building());
+        let logs = root.join("logs");
+        assert_eq!(std::fs::read_to_string(logs.join("play.log")).unwrap(), "the last game\r\n");
+        assert!(std::fs::read_to_string(logs.join("shader-build.log")).unwrap().contains("preload: done"));
+        assert!(!logs.join(shaders::ASIDE).exists());
+    }
+
+    #[test]
+    fn a_failed_build_says_why() {
+        let script = format!("{PRELOAD_STUB}Add-Content -Path $log -Value 'preload: failed: out of video memory'\r\nexit 1\r\n");
+        let (root, rx, _) = build_stub("build-failed", &script, None);
+        let last = until_end(&rx).pop().unwrap();
+        assert_eq!((last.state, last.message.as_str()), ("error", "The shader build failed: out of video memory. See logs\\shader-build.log for details."));
+        assert!(!root.join("logs").join("play.log").exists());
+    }
+
+    #[test]
+    fn a_build_that_says_nothing_is_an_error() {
+        let (_, rx, _) = build_stub("build-silent", "exit 0\r\n", None);
+        let last = until_end(&rx).pop().unwrap();
+        assert_eq!((last.state, last.message.as_str()), ("error", "The shader build ended without saying it was done. See logs\\shader-build.log for details."));
+        let (_, rx, _) = build_stub("build-nothing", "param([switch]$SeriesS)\r\nSet-Content -Path (Join-Path $PSScriptRoot '..\\logs\\play.log') -Value 'preload: nothing listed'\r\n", None);
+        let last = until_end(&rx).pop().unwrap();
+        assert_eq!((last.state, last.message.as_str()), ("idle", "Nothing to build yet. Play once, then build shaders after an update."));
+    }
+
+    #[test]
+    fn a_stopped_build_puts_the_play_log_back() {
+        let script = format!("{PRELOAD_STUB}Start-Sleep -Seconds 60\r\n");
+        let (root, rx, runner) = build_stub("build-stop", &script, Some("the last game\r\n"));
+        while rx.recv_timeout(Duration::from_secs(30)).unwrap().progress.is_none_or(|p| p.finished < 2) {}
+        stop(&runner);
+        let last = until_end(&rx).pop().unwrap();
+        assert_eq!(last.state, "idle");
+        assert!(last.message.starts_with("Stopped."), "{}", last.message);
+        assert!(!runner.building());
+        let logs = root.join("logs");
+        assert_eq!(std::fs::read_to_string(logs.join("play.log")).unwrap(), "the last game\r\n");
+        assert!(std::fs::read_to_string(logs.join("shader-build.log")).unwrap().contains("preload: 2 of 4"));
+    }
+
+    #[test]
+    fn exit_stops_a_build_and_puts_the_play_log_back() {
+        let script = format!("{PRELOAD_STUB}Start-Sleep -Seconds 60\r\n");
+        let (root, rx, runner) = build_stub("build-exit", &script, Some("the last game\r\n"));
+        while rx.recv_timeout(Duration::from_secs(30)).unwrap().progress.is_none() {}
+        stop_build_and_wait(&runner, Duration::from_secs(20));
+        assert!(!runner.building());
+        assert_eq!(std::fs::read_to_string(root.join("logs").join("play.log")).unwrap(), "the last game\r\n");
+    }
+
+    #[test]
+    fn clearing_holds_the_runner() {
+        let runner = Arc::new(Runner::default());
+        let guard = runner.claim_clearing().unwrap();
+        assert!(runner.claim_clearing().is_err());
+        assert!(start(|_| {}, &temp_root("clearing"), runner.clone(), "x", false).is_err());
+        drop(guard);
+        assert!(runner.claim_clearing().is_ok());
     }
 
     #[test]

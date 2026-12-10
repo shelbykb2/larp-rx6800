@@ -1,5 +1,6 @@
 mod ini;
 mod run;
+mod shaders;
 mod system;
 mod zips;
 
@@ -8,14 +9,17 @@ use run::Runner;
 use serde::{Deserialize, Serialize};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use tauri::{AppHandle, Emitter, State};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// The package folder and the game started from it.
 struct Launcher {
     root: PathBuf,
     runner: Arc<Runner>,
     specs: OnceLock<system::Specs>,
+    /// larp.exe's path and modified time, and whether that exe knows `--preload`.
+    preload: Mutex<Option<(PathBuf, SystemTime, bool)>>,
 }
 
 impl Launcher {
@@ -47,6 +51,7 @@ struct View {
     commit_gb: u32,
     os: String,
     running: bool,
+    building: bool,
 }
 
 /// What to write (`Save` in api.ts); every map holds only the keys to set.
@@ -105,6 +110,7 @@ fn view(l: &Launcher) -> View {
         commit_gb: specs.commit_gb,
         os: specs.os.clone(),
         running: l.runner.running(),
+        building: l.runner.building(),
     }
 }
 
@@ -142,19 +148,75 @@ fn save(save: Save, l: State<Launcher>) -> Result<View, String> {
     Ok(view(&l))
 }
 
-#[tauri::command]
-fn start(app: AppHandle, l: State<Launcher>) -> Result<(), String> {
-    if l.runner.running() {
-        return Err("The game is already running.".into());
-    }
-    if !package_ok(&l.root) {
+/// The checks Start and Build shaders share; returns the console and the intro switch.
+fn ready_to_launch(root: &Path) -> Result<(String, bool), String> {
+    if !package_ok(root) {
         return Err("bin\\launch.ps1 or bin\\larp.exe is missing: the launcher has to sit in the larp package folder.".into());
     }
-    if !game_found(ini::read_game_dir(&l.root).as_ref()) {
+    if !game_found(ini::read_game_dir(root).as_ref()) {
         return Err(format!("Pick the game's folder first: the one with {GAME_EXE}."));
     }
-    let (console, intro) = ini::read_launcher(&l.root).unwrap_or_else(|| ("x".into(), false));
+    Ok(ini::read_launcher(root).unwrap_or_else(|| ("x".into(), false)))
+}
+
+#[tauri::command]
+fn start(app: AppHandle, l: State<Launcher>) -> Result<(), String> {
+    let (console, intro) = ready_to_launch(&l.root)?;
     run::start(move |s| { let _ = app.emit("status", s); }, &l.root, l.runner.clone(), &console, intro)
+}
+
+/// Whether bin\larp.exe can build shaders without the game; `None` if that could not be found
+/// out (no larp.exe, or it did not answer in time).
+fn preload_support(l: &Launcher) -> Option<bool> {
+    let exe = l.root.join("bin").join("larp.exe");
+    let modified = std::fs::metadata(&exe).and_then(|m| m.modified()).ok()?;
+    if let Some((path, time, known)) = l.preload.lock().unwrap().as_ref() {
+        if *path == exe && *time == modified {
+            return Some(*known);
+        }
+    }
+    let known = shaders::supports_preload(&exe)?;
+    *l.preload.lock().unwrap() = Some((exe, modified, known));
+    Some(known)
+}
+
+#[tauri::command]
+async fn preload_supported(app: AppHandle) -> Result<Option<bool>, String> {
+    tauri::async_runtime::spawn_blocking(move || preload_support(&app.state::<Launcher>())).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn build_shaders(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let l = app.state::<Launcher>();
+        let (console, intro) = ready_to_launch(&l.root)?;
+        if preload_support(&l) != Some(true) {
+            return Err("This larp.exe cannot build shaders on its own: it needs a newer larp.exe.".to_string());
+        }
+        let emitter = app.clone();
+        run::build(move |s| { let _ = emitter.emit("status", s); }, &l.root, l.runner.clone(), &console, intro)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cache_size(l: State<'_, Launcher>) -> Result<shaders::CacheSize, String> {
+    let root = l.root.clone();
+    tauri::async_runtime::spawn_blocking(move || shaders::cache_size(&root)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_cache(l: State<'_, Launcher>) -> Result<shaders::Cleared, String> {
+    let guard = l.runner.claim_clearing()?;
+    let root = l.root.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cleared = shaders::clear_cache(&root);
+        drop(guard);
+        cleared
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -207,20 +269,33 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Launcher { root: find_root(), runner: Arc::default(), specs: OnceLock::new() })
+        .manage({
+            let root = find_root();
+            let _ = shaders::recover(&root.join("logs"));
+            Launcher { root, runner: Arc::default(), specs: OnceLock::new(), preload: Mutex::new(None) }
+        })
         .invoke_handler(tauri::generate_handler![
             state,
             set_game_dir,
             save,
             start,
             stop,
+            preload_supported,
+            build_shaders,
+            cache_size,
+            clear_cache,
             open_folder,
             zip_logs,
             export_settings,
             import_settings
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the larp-rx6800 launcher");
+        .build(tauri::generate_context!())
+        .expect("error while running the larp-rx6800 launcher")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                run::stop_build_and_wait(&app.state::<Launcher>().runner, std::time::Duration::from_secs(10));
+            }
+        });
 }
 
 #[cfg(test)]

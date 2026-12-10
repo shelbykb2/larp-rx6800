@@ -31,7 +31,10 @@ export type View = {
   /** RAM plus page file. */
   commitGb: number;
   os: string;
+  /** The game is running (not a shader build). */
   running: boolean;
+  /** larp.exe is building shaders without the game. */
+  building: boolean;
 };
 
 /** Every map holds only the keys to set; lines for other keys, and all comments, are kept. */
@@ -44,14 +47,30 @@ export type Save = {
   bindings: Record<string, string>;
 };
 
-export type Status = { state: "idle" | "running" | "error"; message: string };
+export type Progress = { finished: number; total: number; etaSeconds: number | null };
+
+/** `build` is true for the shader build's statuses; `progress` comes with "building" once larp.exe reports it. */
+export type Status = { state: "idle" | "running" | "building" | "error"; message: string; build?: boolean; progress?: Progress };
+
+/** What cache\shaders and cache\pipelines\blobs hold. */
+export type CacheSize = { bytes: number; files: number };
+/** `failed`: files that could not be removed. */
+export type Cleared = { freedBytes: number; files: number; failed: number };
 
 export const api = {
   state: () => invoke<View>("state"),
   setGameDir: (path: string) => invoke<View>("set_game_dir", { path }),
   save: (save: Save) => invoke<View>("save", { save }),
   start: () => invoke<void>("start"),
+  /** Ends the game or a shader build. */
   stop: () => invoke<void>("stop"),
+  /** Whether bin\larp.exe can build shaders without the game; null if it could not be asked. */
+  preloadSupported: () => invoke<boolean | null>("preload_supported"),
+  /** Runs launch.ps1 with RX6800_PRELOAD=1; progress and the end come as `status` events. */
+  buildShaders: () => invoke<void>("build_shaders"),
+  cacheSize: () => invoke<CacheSize>("cache_size"),
+  /** Refused while the game or a build runs. */
+  clearCache: () => invoke<Cleared>("clear_cache"),
   openFolder: (which: "logs" | "package" | "game") => invoke<void>("open_folder", { which }),
   /** Makes the zip in the package folder, shows it in Explorer, returns its path. */
   zipLogs: () => invoke<string>("zip_logs"),
