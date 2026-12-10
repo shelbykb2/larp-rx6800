@@ -878,3 +878,38 @@ button:disabled {
     display: none;
   }
 }
+
+/* Builds */
+.build-tags {
+  display: flex;
+  gap: 8px;
+}
+.build-tags:empty {
+  display: none;
+}
+.build-tag {
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+}
+.build-tag.accent {
+  color: var(--accent-hover);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.check-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.check-row input {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}

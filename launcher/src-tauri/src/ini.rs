@@ -12,6 +12,8 @@ pub const LAUNCHER: &str = "launcher.ini";
 pub const GAME_DIR: &str = "game-dir.txt";
 pub const SETTINGS: &str = "data/7952987A/settings.ini";
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+/// LarpCity's keys file, in place of bindings.ini.
+pub const CONTROLS: &str = "controls.ini";
 
 /// A file's lines and whether it started with a UTF-8 byte-order mark.
 pub struct Lines {
@@ -237,6 +239,23 @@ pub fn check_values(file: &str, values: &Map, comment: &[char]) -> Result<(), St
         }
         if v.contains(['\r', '\n', '=']) || v.contains(comment) {
             return Err(format!("{file}: {k} cannot be {v:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// LarpCity's launch.ps1 reads only `frame_rate` (30, 40 or 60: anything else, `default` too,
+/// stops the start) and `stream_budget` (`default` or a number of MB).
+pub fn check_larpcity_options(values: &Map) -> Result<(), String> {
+    for (k, v) in values {
+        let ok = match k.as_str() {
+            "frame_rate" => matches!(v.as_str(), "30" | "40" | "60"),
+            "stream_budget" => v == "default" || (v.len() <= 7 && v.starts_with(|c: char| ('1'..='9').contains(&c)) && v.bytes().all(|b| b.is_ascii_digit())),
+            _ => return Err(format!("{OPTIONS}: LarpCity has no option {k:?}")),
+        };
+        if !ok {
+            let allowed = if k == "frame_rate" { "30, 40 or 60" } else { "default or a number of MB" };
+            return Err(format!("{OPTIONS}: in LarpCity {k} is {allowed}, not {v:?}"));
         }
     }
     Ok(())
@@ -469,6 +488,32 @@ pub mod tests {
         assert!(check_values(OPTIONS, &map(&[("Frame_Rate", "60")]), &[';', '#']).is_err());
         assert!(check_values(OPTIONS, &map(&[("frame_rate", "6;0")]), &[';', '#']).is_err());
         assert!(check_values(SETTINGS, &map(&[("upscaler_mode", "ultra performance")]), &[';']).is_ok());
+    }
+
+    #[test]
+    fn larpcity_options_never_take_default_and_keep_other_lines() {
+        assert!(check_larpcity_options(&map(&[("frame_rate", "60"), ("stream_budget", "2000")])).is_ok());
+        assert!(check_larpcity_options(&map(&[("stream_budget", "default")])).is_ok());
+        for bad in [
+            map(&[("frame_rate", "default")]),
+            map(&[("frame_rate", "45")]),
+            map(&[("frame_rate", "")]),
+            map(&[("stream_budget", "0")]),
+            map(&[("stream_budget", "12345678")]),
+            map(&[("stream_budget", "2k")]),
+            map(&[("xess_fg", "off")]),
+        ] {
+            assert!(check_larpcity_options(&bad).is_err(), "{bad:?}");
+        }
+        let root = temp_root("options-city");
+        std::fs::write(path(&root, OPTIONS), "; What series-x.cmd and series-s.cmd start the game with\r\n\r\n; Frames a second\r\nframe_rate = 60\r\n\r\n; budget\r\nstream_budget = default\r\nmy_note = kept\r\n").unwrap();
+        let values = map(&[("frame_rate", "40"), ("stream_budget", "3000")]);
+        check_larpcity_options(&values).unwrap();
+        write_options(&root, &values).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path(&root, OPTIONS)).unwrap(),
+            "; What series-x.cmd and series-s.cmd start the game with\r\n\r\n; Frames a second\r\nframe_rate = 40\r\n\r\n; budget\r\nstream_budget = 3000\r\nmy_note = kept\r\n"
+        );
     }
 
     #[test]

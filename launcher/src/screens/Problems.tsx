@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Choice, Section } from "../components/Controls";
 import { Dialog } from "../components/Dialog";
 import { api, CacheSize, Cleared } from "../lib/api";
-import { enabled, resetProblems } from "../lib/choices";
+import { enabled, gameOwnsGraphics, resetProblems } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
 const UNITS = ["bytes", "KB", "MB", "GB", "TB"];
@@ -18,7 +18,7 @@ function sizeText(bytes: number) {
   return unit === 0 ? `${n} bytes` : `${n.toFixed(n < 10 ? 1 : 0)} ${UNITS[unit]}`;
 }
 
-function ShaderCache({ locked, goHome }: { locked: boolean; goHome: () => void }) {
+function ShaderCache({ locked, goHome, canBuild }: { locked: boolean; goHome: () => void; canBuild: boolean }) {
   const [size, setSize] = useState<CacheSize | null>(null);
   const [sizeError, setSizeError] = useState("");
   const [confirming, setConfirming] = useState(false);
@@ -55,7 +55,7 @@ function ShaderCache({ locked, goHome }: { locked: boolean; goHome: () => void }
   return (
     <Section
       title="Shader cache"
-      description="Translations of the game's shaders from earlier builds pile up in cache\shaders and cache\pipelines\blobs, and nothing removes them. Clearing is safe: the lists of what you played stay, and the next start or shader build makes the translations again."
+      description="Translations of the game's shaders from earlier builds pile up in cache\shaders and the blobs folders in cache\pipelines, and nothing removes them. Clearing is safe: the lists of what you played stay, and the next start makes the translations again."
     >
       <p className="card-line" role="status">
         {sizeError
@@ -83,22 +83,25 @@ function ShaderCache({ locked, goHome }: { locked: boolean; goHome: () => void }
         <div className="inline-notice" role="status">
           <span>
             Freed {sizeText(cleared.freedBytes)} ({cleared.files.toLocaleString()} files).
-            {cleared.failed > 0 && ` ${cleared.failed.toLocaleString()} files were in use and stay.`} Press Build shaders on the Home tab to redo the work now
-            instead of at the next start.
+            {cleared.failed > 0 && ` ${cleared.failed.toLocaleString()} files were in use and stay.`}
+            {canBuild ? " Press Build shaders on the Home tab to redo the work now instead of at the next start." : " The next start makes them again."}
           </span>
-          <button type="button" className="secondary-button" onClick={goHome}>
-            <Home size={14} aria-hidden="true" /> Home
-          </button>
+          {canBuild && (
+            <button type="button" className="secondary-button" onClick={goHome}>
+              <Home size={14} aria-hidden="true" /> Home
+            </button>
+          )}
         </div>
       )}
       {confirming && size && (
         <Dialog title="Clear shader cache" onClose={() => setConfirming(false)}>
           <div className="dialog-body">
             <p>
-              Delete {files.toLocaleString()} files ({sizeText(size.bytes)}) in cache\shaders and cache\pipelines\blobs?
+              Delete {files.toLocaleString()} files ({sizeText(size.bytes)}) in cache\shaders and the blobs folders of cache\pipelines?
             </p>
             <p className="muted">
-              The lists of what you played stay, so Build shaders (or the next start) can make everything again. That takes as long as a first start.
+              The lists of what you played stay, so {canBuild ? "Build shaders (or the next start)" : "the next start"} can make everything again. That takes as long
+              as a first start.
             </p>
             <div className="button-row">
               <button type="button" className="primary-button" onClick={() => void clear()}>
@@ -115,8 +118,19 @@ function ShaderCache({ locked, goHome }: { locked: boolean; goHome: () => void }
   );
 }
 
-export function Problems({ choices, settings: s, set, change, locked, goHome }: SettingsProps & { goHome: () => void }) {
+export function Problems({ view, choices, settings: s, set, change, locked, goHome }: SettingsProps & { goHome: () => void }) {
   const on = enabled(choices);
+  const canBuild = view.buildId === "rx6800";
+  if (gameOwnsGraphics(view))
+    return (
+      <div className="page">
+        <p className="page-intro strong">
+          LarpCity's launch script takes no fixes from options.ini besides the frame rate and the stream budget (Home tab). For a problem, see "Reporting a
+          problem" in its README.txt. The shader cache can be cleared here.
+        </p>
+        <ShaderCache locked={locked} goHome={goHome} canBuild={false} />
+      </div>
+    );
   return (
     <div className="page">
       <fieldset className="lock" disabled={locked}>
@@ -143,7 +157,7 @@ export function Problems({ choices, settings: s, set, change, locked, goHome }: 
           <RotateCcw size={14} /> Set every fix back to its default
         </button>
       </fieldset>
-      <ShaderCache locked={locked} goHome={goHome} />
+      <ShaderCache locked={locked} goHome={goHome} canBuild={canBuild} />
     </div>
   );
 }

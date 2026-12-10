@@ -52,10 +52,12 @@ enum Active {
     Build(u32),
     Clearing,
     Updating,
+    /// Installing another build, or switching to one.
+    Installing,
 }
 
-/// What the package is busy with: the game, a shader build, clearing the cache or an update, one
-/// at a time.
+/// What the package is busy with: the game, a shader build, clearing the cache, an update or a
+/// build install, one at a time.
 #[derive(Default)]
 pub struct Runner {
     active: Mutex<Option<Active>>,
@@ -72,8 +74,9 @@ impl Runner {
         matches!(*self.active.lock().unwrap(), Some(Active::Build(_)))
     }
 
+    /// An update, a roll back, a build install or a switch.
     pub fn updating(&self) -> bool {
-        matches!(*self.active.lock().unwrap(), Some(Active::Updating))
+        matches!(*self.active.lock().unwrap(), Some(Active::Updating | Active::Installing))
     }
 
     fn claim(self: &Arc<Self>, what: Active) -> Result<BusyGuard, String> {
@@ -92,6 +95,11 @@ impl Runner {
     pub fn claim_updating(self: &Arc<Self>) -> Result<BusyGuard, String> {
         self.claim(Active::Updating)
     }
+
+    /// Holds the runner busy until the returned guard is dropped.
+    pub fn claim_installing(self: &Arc<Self>) -> Result<BusyGuard, String> {
+        self.claim(Active::Installing)
+    }
 }
 
 pub struct BusyGuard(Arc<Runner>);
@@ -109,6 +117,7 @@ fn idle(active: &Option<Active>) -> Result<(), String> {
         Some(Active::Build(_)) => Err("Shaders are being built: stop that first.".into()),
         Some(Active::Clearing) => Err("The shader cache is being cleared.".into()),
         Some(Active::Updating) => Err("An update is being installed.".into()),
+        Some(Active::Installing) => Err("A build is being installed.".into()),
     }
 }
 
@@ -509,6 +518,19 @@ mod tests {
         assert!(start(|_| {}, &temp_root("updating"), runner.clone(), "x", false).is_err());
         drop(guard);
         assert!(runner.claim_updating().is_ok());
+    }
+
+    #[test]
+    fn installing_holds_the_runner() {
+        let runner = Arc::new(Runner::default());
+        let guard = runner.claim_installing().unwrap();
+        assert!(runner.updating());
+        assert!(runner.claim_clearing().is_err() && runner.claim_updating().is_err() && runner.claim_installing().is_err());
+        assert!(start(|_| {}, &temp_root("installing"), runner.clone(), "x", false).is_err());
+        drop(guard);
+        let clearing = runner.claim_clearing().unwrap();
+        assert!(runner.claim_installing().is_err());
+        drop(clearing);
     }
 
     #[test]

@@ -1,7 +1,9 @@
-//! Updates from the fork's GitHub releases: the runtime (`bin\larp.exe`, `bin\larp.pdb` and
-//! `bin\shader-replace\`) from `rx6800-*` releases, and the launcher itself from `launcher-*`
-//! releases. Nothing is installed without the player asking for it.
+//! Updates from GitHub releases: in an rx6800 folder the runtime (`bin\larp.exe`, `bin\larp.pdb`
+//! and `bin\shader-replace\`) from the fork's `rx6800-*` releases; in a larp-amd or LarpCity folder
+//! the whole package from that project's releases; and the launcher itself from the fork's
+//! `launcher-*` releases. Nothing is installed without the player asking for it.
 
+use crate::builds::{self, BuildId, PackageContents};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -12,13 +14,39 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
-const RELEASES_API: &str = "https://api.github.com/repos/shelbykb2/larp-rx6800/releases?per_page=30";
-const RELEASE_PAGE: &str = "https://github.com/shelbykb2/larp-rx6800/releases/tag/";
-const DOWNLOAD_PREFIX: &str = "https://github.com/shelbykb2/larp-rx6800/releases/download/";
+/// A GitHub repository the launcher takes releases from. `api` is the one request made for it.
+pub struct Repo {
+    pub api: &'static str,
+    page: &'static str,
+    download: &'static str,
+}
+
+pub const FORK: Repo = Repo {
+    api: "https://api.github.com/repos/shelbykb2/larp-rx6800/releases?per_page=30",
+    page: "https://github.com/shelbykb2/larp-rx6800/releases/tag/",
+    download: "https://github.com/shelbykb2/larp-rx6800/releases/download/",
+};
+
+pub const LARP_AMD: Repo = Repo {
+    api: "https://api.github.com/repos/iceboerg00/larp-amd/releases?per_page=30",
+    page: "https://github.com/iceboerg00/larp-amd/releases/tag/",
+    download: "https://github.com/iceboerg00/larp-amd/releases/download/",
+};
+
+/// One release of larp-amd by tag, for an rx6800 base older than the newest 30 releases.
+pub const LARP_AMD_TAG_API: &str = "https://api.github.com/repos/iceboerg00/larp-amd/releases/tags/";
+
+/// larpcity/larp's release list answers `[]`; only `releases/latest` names its releases.
+pub const LARPCITY: Repo = Repo {
+    api: "https://api.github.com/repos/larpcity/larp/releases/latest",
+    page: "https://github.com/larpcity/larp/releases/tag/",
+    download: "https://github.com/larpcity/larp/releases/download/",
+};
+
 const USER_AGENT: &str = "larp-rx6800-launcher";
 const MAX_REDIRECTS: usize = 5;
 const MAX_API_BODY: u64 = 8 * 1024 * 1024;
-const MB: u64 = 1024 * 1024;
+pub const MB: u64 = 1024 * 1024;
 
 pub const RELEASE_FILE: &str = "rx6800-release.txt";
 pub const LAUNCHER_EXE: &str = "larp-launcher.exe";
@@ -134,6 +162,27 @@ pub fn parse_digest(digest: &str) -> Option<String> {
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
 }
 
+/// The release's asset named exactly `name`, when its download address is the one the repository's
+/// releases use.
+fn asset_release(r: &ApiRelease, repo: &Repo, version: &str, name: &str) -> Option<Release> {
+    let asset = r.assets.iter().find(|a| a.name == name)?;
+    if asset.browser_download_url != format!("{}{}/{name}", repo.download, r.tag_name) {
+        return None;
+    }
+    let sha256 = asset.digest.as_deref().and_then(parse_digest);
+    Some(Release {
+        tag: r.tag_name.clone(),
+        version: version.to_string(),
+        page_url: format!("{}{}", repo.page, r.tag_name),
+        asset: name.to_string(),
+        size: asset.size,
+        has_digest: sha256.is_some(),
+        url: asset.browser_download_url.clone(),
+        sha256,
+        published: r.published_at.clone()?,
+    })
+}
+
 fn candidate(r: &ApiRelease, kind: Kind) -> Option<Release> {
     if r.draft || r.prerelease || !valid_tag(&r.tag_name, kind.prefix()) {
         return None;
@@ -142,23 +191,60 @@ fn candidate(r: &ApiRelease, kind: Kind) -> Option<Release> {
     if kind == Kind::Launcher && semver(version).is_none() {
         return None;
     }
-    let name = kind.asset(version);
-    let asset = r.assets.iter().find(|a| a.name == name)?;
-    if asset.browser_download_url != format!("{DOWNLOAD_PREFIX}{}/{name}", r.tag_name) {
+    asset_release(r, &FORK, version, &kind.asset(version))
+}
+
+/// A release list, or the single release `releases/latest` and `releases/tags/<tag>` answer with.
+fn releases_of(json: &str) -> Result<Vec<ApiRelease>, String> {
+    let read = |e: serde_json::Error| format!("GitHub's answer could not be read: {e}");
+    match serde_json::from_str::<serde_json::Value>(json).map_err(read)? {
+        serde_json::Value::Array(list) => list.into_iter().map(serde_json::from_value).collect::<Result<_, _>>().map_err(read),
+        one @ serde_json::Value::Object(_) => Ok(vec![serde_json::from_value(one).map_err(read)?]),
+        _ => Err("GitHub's answer is not a release list.".into()),
+    }
+}
+
+fn larp_amd_release(r: &ApiRelease) -> Option<Release> {
+    let prefix = BuildId::LarpAmd.tag_prefix();
+    if r.draft || r.prerelease || !valid_tag(&r.tag_name, prefix) {
         return None;
     }
-    let sha256 = asset.digest.as_deref().and_then(parse_digest);
-    Some(Release {
-        tag: r.tag_name.clone(),
-        version: version.to_string(),
-        page_url: format!("{RELEASE_PAGE}{}", r.tag_name),
-        asset: name,
-        size: asset.size,
-        has_digest: sha256.is_some(),
-        url: asset.browser_download_url.clone(),
-        sha256,
-        published: r.published_at.clone()?,
-    })
+    let version = &r.tag_name[prefix.len()..];
+    asset_release(r, &LARP_AMD, version, &format!("larp-amd-{version}.zip"))
+}
+
+/// The newest larp-amd release (`amd-*`, zip `larp-amd-<version>.zip`).
+pub fn latest_larp_amd(json: &str) -> Result<Option<Release>, String> {
+    Ok(releases_of(json)?.iter().filter_map(larp_amd_release).max_by(|a, b| (&a.published, &a.tag).cmp(&(&b.published, &b.tag))))
+}
+
+/// The larp-amd release with this tag, if it is a stable one with its zip.
+pub fn larp_amd_tagged(json: &str, tag: &str) -> Result<Option<Release>, String> {
+    Ok(releases_of(json)?.iter().filter(|r| r.tag_name == tag).find_map(larp_amd_release))
+}
+
+/// A LarpCity release: the FULL zip for a new folder, the UPDATE zip for one that has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CityRelease {
+    pub full: Release,
+    pub update: Option<Release>,
+}
+
+/// The newest stable LarpCity Windows release: tags `v<major>.<minor>.<patch>` only (so no `-amd`,
+/// `-linux`, `-arc` or `-rc` tag), with a `larp-<tag>-windows-FULL.zip`. The release also carries
+/// other systems' zips, so names are matched exactly.
+pub fn latest_larpcity(json: &str) -> Result<Option<CityRelease>, String> {
+    let best = releases_of(json)?
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && valid_tag(&r.tag_name, "v"))
+        .filter_map(|r| {
+            let version = semver(&r.tag_name[1..])?;
+            let full = asset_release(r, &LARPCITY, &r.tag_name[1..], &format!("larp-{}-windows-FULL.zip", r.tag_name))?;
+            let update = asset_release(r, &LARPCITY, &r.tag_name[1..], &format!("larp-{}-windows-UPDATE.zip", r.tag_name));
+            Some((version, CityRelease { full, update }))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(best.map(|(_, r)| r))
 }
 
 /// Picks the newest runtime release, and the newest launcher release above `running` (the
@@ -210,16 +296,17 @@ fn agent(body_timeout: Duration) -> ureq::Agent {
         .new_agent()
 }
 
-/// The release list's JSON. Sends nothing but the request and a generic user agent.
-pub fn fetch_releases() -> Result<String, String> {
+/// The JSON of one api.github.com request. Sends nothing but the request and a generic user agent.
+pub fn fetch_json(url: &str) -> Result<String, String> {
     let mut response = agent(Duration::from_secs(30))
-        .get(RELEASES_API)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Could not reach GitHub: {e}"))?;
     match response.status().as_u16() {
         200 => {}
         403 | 429 => return Err(RATE_LIMITED.into()),
+        404 => return Err("GitHub has no such release.".into()),
         s => return Err(format!("GitHub answered with status {s}.")),
     }
     response.body_mut().with_config().limit(MAX_API_BODY).read_to_string().map_err(|e| format!("Could not read GitHub's answer: {e}"))
@@ -423,6 +510,15 @@ pub fn installed(root: &Path) -> Option<String> {
     valid_tag(&tag, Kind::Runtime.prefix()).then_some(tag)
 }
 
+/// The installed release of the folder's build: rx6800's from `bin\rx6800-release.txt`, the
+/// others' from the launcher's marker; `None` when unknown.
+pub fn installed_tag(root: &Path, build: BuildId) -> Option<String> {
+    match build {
+        BuildId::Rx6800 => installed(root),
+        _ => builds::read_marker(root).filter(|m| m.id == build).and_then(|m| m.tag),
+    }
+}
+
 fn exe_backup(bin: &Path, tag: &str) -> PathBuf {
     bin.join(format!("larp.exe.before-{tag}.bak"))
 }
@@ -431,12 +527,20 @@ fn pdb_backup(bin: &Path, tag: &str) -> PathBuf {
     bin.join(format!("larp.pdb.before-{tag}.bak"))
 }
 
+fn script_backup(bin: &Path, tag: &str) -> PathBuf {
+    bin.join(format!("launch.ps1.before-{tag}.bak"))
+}
+
 fn shaders_aside(bin: &Path, tag: &str) -> PathBuf {
     bin.join(format!("shader-replace.before-{tag}"))
 }
 
-fn record_file(bin: &Path, tag: &str) -> PathBuf {
-    bin.join(format!("rx6800-release.before-{tag}.txt"))
+fn record_stem(build: BuildId) -> &'static str {
+    if build == BuildId::Rx6800 { "rx6800-release" } else { "launcher-build" }
+}
+
+fn record_file(bin: &Path, build: BuildId, tag: &str) -> PathBuf {
+    bin.join(format!("{}.before-{tag}.txt", record_stem(build)))
 }
 
 /// What an update replaced, kept beside its backups: the backups' names carry the new tag only.
@@ -454,13 +558,13 @@ impl Record {
         format!("previous = {}\r\nadded = {}\r\nmade = {}\r\n", self.previous.as_deref().unwrap_or("unknown"), added.join(", "), self.made)
     }
 
-    fn read(file: &Path) -> Record {
+    fn read(file: &Path, build: BuildId) -> Record {
         let mut r = Record::default();
         for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
             match k.trim() {
-                "previous" => r.previous = valid_tag(v, Kind::Runtime.prefix()).then(|| v.to_string()),
+                "previous" => r.previous = valid_tag(v, build.tag_prefix()).then(|| v.to_string()),
                 "added" => {
                     r.added_pdb = v.split(',').any(|a| a.trim() == "larp.pdb");
                     r.added_shaders = v.split(',').any(|a| a.trim() == "shader-replace");
@@ -489,7 +593,7 @@ fn copy_over(from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
-fn append_line(file: &Path, line: &str) -> Result<(), String> {
+pub fn append_line(file: &Path, line: &str) -> Result<(), String> {
     let mut bytes = std::fs::read(file).unwrap_or_default();
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         bytes.extend_from_slice(b"\r\n");
@@ -574,7 +678,7 @@ fn swap_steps(root: &Path, staging: &Path, tag: &str, contents: &Contents, made:
         put_bytes(&pdb_bak, None)?;
     }
     let record = Record { previous: installed(root), added_pdb: contents.pdb && !had_pdb, added_shaders: contents.shaders && !had_shaders, made };
-    let record_path = record_file(&bin, tag);
+    let record_path = record_file(&bin, BuildId::Rx6800, tag);
     std::fs::write(&record_path, record.text()).map_err(io(&record_path))?;
     undo.push(Undo::RemoveFile(record_path));
 
@@ -636,16 +740,17 @@ pub fn swap_runtime(root: &Path, staging: &Path, tag: &str, contents: &Contents,
     }
 }
 
-/// The runtime backups this feature made, by tag. Other names (hand-made backups) never match.
-fn generations(bin: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+/// The backups updates made, by tag. Other names (hand-made backups) never match.
+fn generations(bin: &Path, build: BuildId) -> BTreeMap<String, Vec<PathBuf>> {
     let mut found: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(bin) else { return found };
+    let record_head = format!("{}.before-", record_stem(build));
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let tag = [("larp.exe.before-", ".bak"), ("larp.pdb.before-", ".bak"), ("rx6800-release.before-", ".txt"), ("shader-replace.before-", "")]
+        let tag = [("larp.exe.before-", ".bak"), ("larp.pdb.before-", ".bak"), ("launch.ps1.before-", ".bak"), (record_head.as_str(), ".txt"), ("shader-replace.before-", "")]
             .iter()
             .find_map(|(head, tail)| name.strip_prefix(head).and_then(|r| r.strip_suffix(tail)))
-            .filter(|t| valid_tag(t, Kind::Runtime.prefix()));
+            .filter(|t| valid_tag(t, build.tag_prefix()));
         if let Some(tag) = tag {
             found.entry(tag.to_string()).or_default().push(entry.path());
         }
@@ -662,9 +767,9 @@ fn remove_any(path: &Path) {
 }
 
 /// Keeps the generation just made (`keep`) and the most recent one before it; removes the rest.
-pub fn prune(bin: &Path, keep: &str) {
-    let all = generations(bin);
-    let previous = all.keys().filter(|t| *t != keep).max_by_key(|t| (Record::read(&record_file(bin, t)).made, (*t).clone())).cloned();
+pub fn prune(bin: &Path, build: BuildId, keep: &str) {
+    let all = generations(bin, build);
+    let previous = all.keys().filter(|t| *t != keep).max_by_key(|t| (Record::read(&record_file(bin, build, t), build).made, (*t).clone())).cloned();
     for (tag, paths) in all {
         if tag != keep && Some(&tag) != previous.as_ref() {
             paths.iter().for_each(|p| remove_any(p));
@@ -681,19 +786,34 @@ pub struct Rollback {
     pub to: Option<String>,
 }
 
-pub fn rollback_info(root: &Path) -> Option<Rollback> {
-    let from = installed(root)?;
+pub fn rollback_info(root: &Path, build: BuildId) -> Option<Rollback> {
+    let from = installed_tag(root, build)?;
     let bin = root.join("bin");
-    exe_backup(&bin, &from).is_file().then(|| Rollback { to: Record::read(&record_file(&bin, &from)).previous, from })
+    exe_backup(&bin, &from).is_file().then(|| Rollback { to: Record::read(&record_file(&bin, build, &from), build).previous, from })
 }
 
-/// Restores the backup generation of the installed tag and rewrites (or removes)
-/// rx6800-release.txt to say what is installed again.
-pub fn roll_back(root: &Path, now: u64) -> Result<Rollback, String> {
-    let info = rollback_info(root).ok_or("There is no update of the launcher's to roll back.")?;
+/// Writes `tag` (or nothing known) as the installed release: rx6800-release.txt for rx6800, and
+/// the marker's tag for every build that has a marker.
+pub fn set_installed(root: &Path, build: BuildId, tag: Option<&str>) -> Result<(), String> {
+    if build == BuildId::Rx6800 {
+        let release = root.join("bin").join(RELEASE_FILE);
+        match tag {
+            Some(t) => std::fs::write(&release, format!("{t}\r\n")).map_err(io(&release))?,
+            None => put_bytes(&release, None)?,
+        }
+    }
+    if builds::read_marker(root).is_some_and(|m| m.id == build) {
+        builds::set_marker_tag(root, tag)?;
+    }
+    Ok(())
+}
+
+/// Restores the backup generation of the installed tag and says again what is installed.
+pub fn roll_back(root: &Path, build: BuildId, now: u64) -> Result<Rollback, String> {
+    let info = rollback_info(root, build).ok_or("There is no update of the launcher's to roll back.")?;
     let bin = root.join("bin");
     let tag = &info.from;
-    let record = Record::read(&record_file(&bin, tag));
+    let record = Record::read(&record_file(&bin, build, tag), build);
     let shaders = bin.join("shader-replace");
     let aside = shaders_aside(&bin, tag);
     let leaving = bin.join(format!("shader-replace.rolled-back-{tag}"));
@@ -719,19 +839,206 @@ pub fn roll_back(root: &Path, now: u64) -> Result<Rollback, String> {
     } else if record.added_pdb {
         put_bytes(&pdb, None)?;
     }
+    let script_bak = script_backup(&bin, tag);
+    if script_bak.is_file() {
+        copy_over(&script_bak, &bin.join("launch.ps1"))?;
+    }
     let exe_bak = exe_backup(&bin, tag);
     copy_over(&exe_bak, &bin.join("larp.exe"))?;
-    let release = bin.join(RELEASE_FILE);
-    match &info.to {
-        Some(previous) => std::fs::write(&release, format!("{previous}\r\n")).map_err(io(&release))?,
-        None => put_bytes(&release, None)?,
-    }
+    set_installed(root, build, info.to.as_deref())?;
     let to = info.to.as_deref().unwrap_or("the version before it");
     let _ = append_line(&root.join("BUILD.txt"), &format!("rolled back from {tag} to {to} by the launcher, {}", utc_date(now)));
-    for p in [exe_bak, pdb_bak, record_file(&bin, tag)] {
+    for p in [exe_bak, pdb_bak, script_bak, record_file(&bin, build, tag)] {
         let _ = std::fs::remove_file(p);
     }
     Ok(info)
+}
+
+/// Package files an update never replaces: the player's own settings and the launcher's files.
+/// Those in `KEEP` are written only when the folder has none.
+const NEVER: [&str; 4] = ["bin/larp-launcher.exe", "bin/larp-launcher.exe.old", "bin/launcher-build.txt", "bin/rx6800-release.txt"];
+const KEEP: [&str; 5] = ["options.ini", "bindings.ini", "game-dir.txt", "launcher.ini", "launcher-rx6800.cmd"];
+const KEPT_FOLDERS: [&str; 4] = ["cache", "data", "logs", "mods"];
+
+/// `None`: never written; `Some(true)`: written only when missing; `Some(false)`: replaced.
+fn update_rule(rel: &str, build: BuildId) -> Option<bool> {
+    let rel = rel.to_ascii_lowercase();
+    if NEVER.contains(&rel.as_str()) || KEPT_FOLDERS.iter().any(|f| rel.split('/').next() == Some(*f)) {
+        return None;
+    }
+    Some(KEEP.contains(&rel.as_str()) || (build == BuildId::LarpCity && rel == "controls.ini"))
+}
+
+fn staged_files(dir: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).map_err(io(dir))?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        if path == "bin/shader-replace" {
+            continue;
+        }
+        if entry.path().is_dir() {
+            staged_files(&entry.path(), &path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// One package update: the folder, the unpacked package and the release it is.
+pub struct PackageUpdate<'a> {
+    pub root: &'a Path,
+    pub staging: &'a Path,
+    pub build: BuildId,
+    pub tag: &'a str,
+    pub contents: &'a PackageContents,
+    pub made: u64,
+}
+
+fn full_steps(u: &PackageUpdate, hook: &mut dyn FnMut(Step) -> Result<(), String>, undo: &mut Vec<Undo>, replaced: &mut Vec<PathBuf>) -> Result<(), String> {
+    let PackageUpdate { root, staging, build, tag, contents, made } = *u;
+    let bin = root.join("bin");
+    let staged = staging.join("bin");
+    let pdb = bin.join("larp.pdb");
+    let script = bin.join("launch.ps1");
+    let shaders = bin.join("shader-replace");
+
+    hook(Step::Backup)?;
+    let had_pdb = pdb.is_file();
+    let had_shaders = shaders.is_dir();
+    let exe_bak = exe_backup(&bin, tag);
+    std::fs::copy(bin.join("larp.exe"), &exe_bak).map_err(io(&exe_bak))?;
+    undo.push(Undo::RemoveFile(exe_bak));
+    let pdb_bak = pdb_backup(&bin, tag);
+    put_bytes(&pdb_bak, None)?;
+    if had_pdb && contents.pdb {
+        std::fs::copy(&pdb, &pdb_bak).map_err(io(&pdb_bak))?;
+        undo.push(Undo::RemoveFile(pdb_bak));
+    }
+    let script_bak = script_backup(&bin, tag);
+    put_bytes(&script_bak, None)?;
+    if script.is_file() {
+        std::fs::copy(&script, &script_bak).map_err(io(&script_bak))?;
+        undo.push(Undo::RemoveFile(script_bak));
+    }
+    let record = Record { previous: installed_tag(root, build), added_pdb: contents.pdb && !had_pdb, added_shaders: contents.shaders && !had_shaders, made };
+    let record_path = record_file(&bin, build, tag);
+    std::fs::write(&record_path, record.text()).map_err(io(&record_path))?;
+    undo.push(Undo::RemoveFile(record_path));
+
+    if contents.shaders {
+        hook(Step::Shaders)?;
+        let aside = shaders_aside(&bin, tag);
+        if aside.exists() {
+            std::fs::remove_dir_all(&aside).map_err(io(&aside))?;
+        }
+        if had_shaders {
+            std::fs::rename(&shaders, &aside).map_err(io(&shaders))?;
+            undo.push(Undo::Rename { from: aside, to: shaders.clone() });
+        }
+        std::fs::rename(staged.join("shader-replace"), &shaders).map_err(io(&shaders))?;
+        undo.push(Undo::RemoveDir(shaders));
+    }
+
+    hook(Step::Exe)?;
+    let mut files = Vec::new();
+    staged_files(staging, "", &mut files)?;
+    for rel in files {
+        let Some(only_if_missing) = update_rule(&rel, build) else { continue };
+        let dest = crate::ini::path(root, &rel);
+        if only_if_missing && dest.exists() {
+            continue;
+        }
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir).map_err(io(dir))?;
+        }
+        if dest.exists() {
+            let mut name = dest.file_name().unwrap_or_default().to_os_string();
+            name.push(".update-old");
+            let old = dest.with_file_name(name);
+            put_bytes(&old, None)?;
+            std::fs::rename(&dest, &old).map_err(io(&dest))?;
+            undo.push(Undo::Rename { from: old.clone(), to: dest.clone() });
+            replaced.push(old);
+        }
+        std::fs::rename(crate::ini::path(staging, &rel), &dest).map_err(io(&dest))?;
+        undo.push(Undo::RemoveFile(dest));
+    }
+
+    hook(Step::ReleaseFile)?;
+    let marker = bin.join(builds::MARKER);
+    let before = std::fs::read(&marker).ok();
+    undo.push(Undo::Bytes { file: marker, bytes: before });
+    builds::write_marker(root, build, Some(tag))
+}
+
+/// Puts an extracted larp-amd or LarpCity package over the folder: `bin\shader-replace` is
+/// swapped whole (a package carries its complete set), every other file replaced except the
+/// player's settings and the launcher's files. larp.exe, larp.pdb, launch.ps1 and the shaders
+/// are kept as the `before-<tag>` backup for Roll back; on a failure every step is undone.
+pub fn apply_package(u: &PackageUpdate, hook: &mut dyn FnMut(Step) -> Result<(), String>) -> Result<(), String> {
+    if !u.root.join("bin").join("larp.exe").is_file() {
+        return Err("bin\\larp.exe is missing: the launcher has to sit in the larp package folder.".into());
+    }
+    if installed_tag(u.root, u.build).as_deref() == Some(u.tag) {
+        return Err(format!("{} is already installed.", u.tag));
+    }
+    let mut undo = Vec::new();
+    let mut replaced = Vec::new();
+    let Err(e) = full_steps(u, hook, &mut undo, &mut replaced) else {
+        for old in replaced {
+            let _ = std::fs::remove_file(old);
+        }
+        return Ok(());
+    };
+    let failed: Vec<String> = undo.iter().rev().filter_map(|u| u.apply().err()).collect();
+    if failed.is_empty() {
+        Err(format!("The update failed and the previous files are back: {e}"))
+    } else {
+        Err(format!("The update failed ({e}), and putting the previous files back failed too: {}", failed.join("; ")))
+    }
+}
+
+/// Unpacks a verified package zip next to the folder and puts it in with [`apply_package`].
+pub fn update_from_zip(root: &Path, build: BuildId, zip: &Path, tag: &str, made: u64) -> Result<(), String> {
+    if build == BuildId::Rx6800 || !valid_tag(tag, build.tag_prefix()) {
+        return Err(format!("{tag} is not a {} release.", build.label()));
+    }
+    let staging = root.join("updates").join(format!("staging-{tag}"));
+    match std::fs::remove_dir_all(&staging) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", staging.display())),
+        _ => {}
+    }
+    let result = builds::extract_package(zip, build, &staging, &builds::FULL_LIMITS)
+        .and_then(|contents| apply_package(&PackageUpdate { root, staging: &staging, build, tag, contents: &contents, made }, &mut |_| Ok(())));
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir(root.join("updates"));
+    result?;
+    prune(&root.join("bin"), build, tag);
+    Ok(())
+}
+
+/// Downloads, verifies and installs a larp-amd or LarpCity release over the folder.
+pub fn install_package(root: &Path, build: BuildId, release: &Release, progress: &mut dyn FnMut(&'static str, u64, u64)) -> Result<String, String> {
+    let sha256 = release.sha256.as_deref().ok_or(NO_DIGEST)?;
+    if installed_tag(root, build).as_deref() == Some(release.tag.as_str()) {
+        return Err(format!("{} is already installed.", release.tag));
+    }
+    let updates = root.join("updates");
+    let part = updates.join(format!("{}.part", release.asset));
+    let result = (|| {
+        download(release, &part, &builds::FULL_LIMITS, &mut |done, total| progress("downloading", done, total))?;
+        progress("verifying", 0, 0);
+        verify(&part, release.size, sha256)?;
+        progress("installing", 0, 0);
+        update_from_zip(root, build, &part, &release.tag, now())?;
+        Ok(format!("Updated to {}. The first start will rebuild shaders.", release.tag))
+    })();
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_dir(&updates);
+    result
 }
 
 /// The launcher exe this run may replace: only the package's own `bin\larp-launcher.exe`, and
@@ -833,7 +1140,8 @@ pub fn install(root: &Path, release: &Release, kind: Kind, launcher_exe: Option<
             _ => {
                 let made = now();
                 swap_runtime(root, &staging, &release.tag, &contents, made, &mut |_| Ok(()))?;
-                prune(&root.join("bin"), &release.tag);
+                prune(&root.join("bin"), BuildId::Rx6800, &release.tag);
+                set_installed(root, BuildId::Rx6800, Some(&release.tag))?;
                 Ok(format!("Updated to {}. The first start will rebuild shaders; press Build shaders to do that now.", release.tag))
             }
         }
@@ -1128,18 +1436,18 @@ mod tests {
         assert!(bin.join("shader-replace.before-rx6800-4.6.1-r1").join("1111111111111111.ps.dxil").is_file());
         assert_eq!(installed(&root).as_deref(), Some("rx6800-4.6.1-r1"));
         assert_eq!(std::fs::read_to_string(root.join("BUILD.txt")).unwrap(), "larp-rx6800 4.6.1\r\nupdated to rx6800-4.6.1-r1 by the launcher, 2026-12-09\r\n");
-        assert_eq!(rollback_info(&root), Some(Rollback { from: "rx6800-4.6.1-r1".into(), to: Some("rx6800-4.6.0-r1".into()) }));
+        assert_eq!(rollback_info(&root, BuildId::Rx6800), Some(Rollback { from: "rx6800-4.6.1-r1".into(), to: Some("rx6800-4.6.0-r1".into()) }));
         assert!(swap_runtime(&root, &staging, "rx6800-4.6.1-r1", &contents, 100, &mut ok).unwrap_err().contains("already installed"));
 
-        let back = roll_back(&root, 1_796_860_800).unwrap();
+        let back = roll_back(&root, BuildId::Rx6800, 1_796_860_800).unwrap();
         assert_eq!(back.to.as_deref(), Some("rx6800-4.6.0-r1"));
         assert_eq!(std::fs::read(bin.join("larp.exe")).unwrap(), b"MZ old");
         assert_eq!(std::fs::read(bin.join("larp.pdb")).unwrap(), b"old pdb");
         assert!(bin.join("shader-replace").join("1111111111111111.ps.dxil").is_file());
         assert!(!bin.join("shader-replace").join("2222222222222222.cs.dxil").exists());
         assert_eq!(installed(&root).as_deref(), Some("rx6800-4.6.0-r1"));
-        assert!(generations(&bin).is_empty());
-        assert!(rollback_info(&root).is_none());
+        assert!(generations(&bin, BuildId::Rx6800).is_empty());
+        assert!(rollback_info(&root, BuildId::Rx6800).is_none());
         assert!(std::fs::read_to_string(root.join("BUILD.txt")).unwrap().ends_with("rolled back from rx6800-4.6.1-r1 to rx6800-4.6.0-r1 by the launcher, 2026-12-10\r\n"));
         assert_eq!(std::fs::read(bin.join("larp.exe.before-preload-20261209.bak")).unwrap(), b"mine");
     }
@@ -1152,8 +1460,8 @@ mod tests {
         std::fs::remove_dir_all(bin.join("shader-replace")).unwrap();
         let (staging, contents) = stage(&root, "rx6800-1", true, true);
         swap_runtime(&root, &staging, "rx6800-1", &contents, 1, &mut ok).unwrap();
-        assert_eq!(rollback_info(&root).unwrap().to, None);
-        roll_back(&root, 0).unwrap();
+        assert_eq!(rollback_info(&root, BuildId::Rx6800).unwrap().to, None);
+        roll_back(&root, BuildId::Rx6800, 0).unwrap();
         assert!(!bin.join(RELEASE_FILE).exists());
         assert!(!bin.join("larp.pdb").exists());
         assert!(!bin.join("shader-replace").exists());
@@ -1190,21 +1498,21 @@ mod tests {
         for (i, tag) in ["rx6800-2", "rx6800-3", "rx6800-4"].iter().enumerate() {
             let (staging, contents) = stage(&root, tag, true, true);
             swap_runtime(&root, &staging, tag, &contents, 10 + i as u64, &mut ok).unwrap();
-            prune(&bin, tag);
+            prune(&bin, BuildId::Rx6800, tag);
         }
         std::fs::write(bin.join("larp.exe.bak"), b"mine").unwrap();
         std::fs::write(bin.join("larp.exe.before-rx6800-x.bak.old"), b"mine").unwrap();
-        prune(&bin, "rx6800-4");
-        let left: Vec<String> = generations(&bin).into_keys().collect();
+        prune(&bin, BuildId::Rx6800, "rx6800-4");
+        let left: Vec<String> = generations(&bin, BuildId::Rx6800).into_keys().collect();
         assert_eq!(left, ["rx6800-3", "rx6800-4"]);
         assert!(!bin.join("shader-replace.before-rx6800-2").exists());
         assert!(bin.join("shader-replace.before-rx6800-3").is_dir());
         for mine in ["larp.exe.before-preload-20261209.bak", "larp.exe.bak", "larp.exe.before-rx6800-x.bak.old"] {
             assert_eq!(std::fs::read(bin.join(mine)).unwrap(), b"mine", "{mine}");
         }
-        let back = roll_back(&root, 0).unwrap();
+        let back = roll_back(&root, BuildId::Rx6800, 0).unwrap();
         assert_eq!(back.to.as_deref(), Some("rx6800-3"));
-        assert_eq!(rollback_info(&root).unwrap().to.as_deref(), Some("rx6800-2"));
+        assert_eq!(rollback_info(&root, BuildId::Rx6800).unwrap().to.as_deref(), Some("rx6800-2"));
     }
 
     #[test]
@@ -1242,12 +1550,231 @@ mod tests {
         assert_eq!(utc_date(1_796_774_400), "2026-12-09");
     }
 
+    fn repo_asset(repo: &str, tag: &str, name: &str) -> String {
+        format!(r#"{{"name":"{name}","size":1000,"browser_download_url":"https://github.com/{repo}/releases/download/{tag}/{name}","digest":"sha256:{SHA}"}}"#)
+    }
+
+    #[test]
+    fn larp_amd_selection_takes_the_newest_stable_amd_tag() {
+        let amd = |tag: &str, published: &str, pre: bool, name: &str| release(tag, published, false, pre, &[repo_asset("iceboerg00/larp-amd", tag, name)]);
+        let json = format!(
+            "[{}]",
+            [
+                amd("amd-4.7-test", "2026-12-10T00:00:00Z", true, "larp-amd-4.7-test.zip"),
+                amd("amd-4.6.1", "2026-12-08T09:23:17Z", false, "larp-amd-4.6.1.zip"),
+                amd("amd-4.6", "2026-12-07T19:55:07Z", false, "larp-amd-4.6.zip"),
+                amd("v2026.12.06-amd-4.5.1", "2026-12-09T00:00:00Z", false, "larp-amd-fix-4.5.1.zip"),
+                amd("amd-4.8", "2026-12-11T00:00:00Z", false, "other.zip"),
+                release("amd-4.9", "2026-12-12T00:00:00Z", true, false, &[repo_asset("iceboerg00/larp-amd", "amd-4.9", "larp-amd-4.9.zip")]),
+                release("amd-5.0", "2026-12-13T00:00:00Z", false, false, &[repo_asset("evil/larp-amd", "amd-5.0", "larp-amd-5.0.zip")]),
+            ]
+            .join(",")
+        );
+        let r = latest_larp_amd(&json).unwrap().unwrap();
+        assert_eq!((r.tag.as_str(), r.version.as_str(), r.asset.as_str()), ("amd-4.6.1", "4.6.1", "larp-amd-4.6.1.zip"));
+        assert_eq!(r.page_url, "https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.6.1");
+        assert_eq!(r.sha256.as_deref(), Some(SHA));
+        assert_eq!(larp_amd_tagged(&json, "amd-4.6").unwrap().unwrap().asset, "larp-amd-4.6.zip");
+        assert_eq!(larp_amd_tagged(&json, "amd-4.7-test").unwrap(), None);
+        let one = amd("amd-4.6.1", "2026-12-08T09:23:17Z", false, "larp-amd-4.6.1.zip");
+        assert_eq!(larp_amd_tagged(&one, "amd-4.6.1").unwrap().unwrap().tag, "amd-4.6.1");
+    }
+
+    #[test]
+    fn larpcity_selection_skips_other_systems_and_prereleases() {
+        let assets = |tag: &str| {
+            ["amd-windows-amd-FULL", "amd-windows-amd-UPDATE", "linux-linux-FULL", "windows-FULL", "windows-UPDATE"]
+                .iter()
+                .map(|k| repo_asset("larpcity/larp", tag, &format!("larp-{tag}-{k}.zip")))
+                .collect::<Vec<_>>()
+        };
+        let latest = release("v1.3.0", "2026-12-09T01:12:27Z", false, false, &assets("v1.3.0"));
+        let c = latest_larpcity(&latest).unwrap().unwrap();
+        assert_eq!((c.full.tag.as_str(), c.full.version.as_str()), ("v1.3.0", "1.3.0"));
+        assert_eq!(c.full.asset, "larp-v1.3.0-windows-FULL.zip");
+        assert_eq!(c.update.unwrap().asset, "larp-v1.3.0-windows-UPDATE.zip");
+        assert_eq!(c.full.page_url, "https://github.com/larpcity/larp/releases/tag/v1.3.0");
+
+        let list = format!(
+            "[{}]",
+            [
+                release("v1.4.0-rc.1", "2026-12-20T00:00:00Z", false, false, &assets("v1.4.0-rc.1")),
+                release("v1.3.1-amd", "2026-12-19T00:00:00Z", false, false, &assets("v1.3.1-amd")),
+                release("v1.3.1-linux", "2026-12-19T00:00:00Z", false, false, &assets("v1.3.1-linux")),
+                release("v1.3.1-arc", "2026-12-19T00:00:00Z", false, false, &assets("v1.3.1-arc")),
+                release("v1.5.0", "2026-12-21T00:00:00Z", false, true, &assets("v1.5.0")),
+                release("v1.6.0", "2026-12-21T00:00:00Z", true, false, &assets("v1.6.0")),
+                release("v1.2.9", "2026-12-22T00:00:00Z", false, false, &[repo_asset("larpcity/larp", "v1.2.9", "larp-v1.2.9-amd-windows-amd-FULL.zip")]),
+                release("v1.2.10", "2026-12-23T00:00:00Z", false, false, &assets("v1.2.10")),
+                latest.clone(),
+            ]
+            .join(",")
+        );
+        assert_eq!(latest_larpcity(&list).unwrap().unwrap().full.tag, "v1.3.0");
+        let only_rc = release("v1.4.0-rc1", "2026-12-20T00:00:00Z", false, false, &assets("v1.4.0-rc1"));
+        assert_eq!(latest_larpcity(&only_rc).unwrap(), None);
+        assert_eq!(latest_larpcity("[]").unwrap(), None);
+        assert!(latest_larpcity("\"x\"").is_err());
+    }
+
+    fn full_package(name: &str, build: BuildId, tag: Option<&str>) -> PathBuf {
+        let root = temp_root(name);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(bin.join("shader-replace")).unwrap();
+        for d in ["cache/shaders", "data/7952987A", "logs", "mods"] {
+            std::fs::create_dir_all(crate::ini::path(&root, d)).unwrap();
+        }
+        std::fs::write(bin.join("larp.exe"), b"MZ old").unwrap();
+        std::fs::write(bin.join("launch.ps1"), b"old script").unwrap();
+        std::fs::write(bin.join("old.dll"), b"old dll").unwrap();
+        std::fs::write(bin.join("larp-launcher.exe"), b"MZ my launcher").unwrap();
+        std::fs::write(bin.join("shader-replace").join("1111111111111111.compute.dxil"), b"old").unwrap();
+        for (f, text) in [
+            ("options.ini", "frame_rate = 40\r\n"),
+            ("bindings.ini", "MoveUp = Z\r\n"),
+            ("controls.ini", "move_up = Z\r\n"),
+            ("game-dir.txt", "\u{feff}D:\\Game\r\n"),
+            ("launcher.ini", "s\r\n"),
+            ("launcher-rx6800.cmd", "mine\r\n"),
+            ("BUILD.txt", "old build\r\n"),
+            ("cache/shaders/x", "cache"),
+            ("data/7952987A/save", "save"),
+            ("logs/play.log", "log"),
+            ("mods/m", "mod"),
+        ] {
+            std::fs::write(crate::ini::path(&root, f), text).unwrap();
+        }
+        if let Some(tag) = tag {
+            builds::write_marker(&root, build, Some(tag)).unwrap();
+        }
+        root
+    }
+
+    fn package_zip(root: &Path, build: BuildId, tag: &str) -> PathBuf {
+        let pre = if build == BuildId::LarpCity { "Larp/" } else { "" };
+        let names = [
+            "BUILD.txt",
+            "options.ini",
+            "bindings.ini",
+            "controls.ini",
+            "game-dir.txt",
+            "launcher.ini",
+            "launcher-rx6800.cmd",
+            "new.txt",
+            "bin/larp.exe",
+            "bin/launch.ps1",
+            "bin/new.dll",
+            "bin/larp-launcher.exe",
+            "bin/launcher-build.txt",
+            "bin/shader-replace/2222222222222222.compute.dxil",
+            "bin/shader-replace/nvidia-od/heap-2097152/3333333333333333.compute.dxil",
+        ];
+        let owned: Vec<(String, Vec<u8>)> = names
+            .iter()
+            .map(|n| (format!("{pre}{n}"), if n.ends_with(".exe") { format!("MZ {tag} {n}").into_bytes() } else { format!("{tag} {n}").into_bytes() }))
+            .collect();
+        let mut entries: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        if build == BuildId::LarpCity {
+            entries.push(("INSTALL-UPDATE.txt", b"read me"));
+        }
+        let z = root.parent().unwrap().join(format!("{}-{tag}.zip", root.file_name().unwrap().to_string_lossy()));
+        zip_with(&z, &entries);
+        z
+    }
+
+    fn read(root: &Path, rel: &str) -> String {
+        std::fs::read_to_string(crate::ini::path(root, rel)).unwrap()
+    }
+
+    #[test]
+    fn package_updates_keep_the_players_files_and_roll_back() {
+        for (build, old, new) in [(BuildId::LarpAmd, "amd-4.6", "amd-4.6.1"), (BuildId::LarpCity, "v1.2.0", "v1.3.0")] {
+            let root = full_package("pkg-update", build, Some(old));
+            let zip = package_zip(&root, build, new);
+            update_from_zip(&root, build, &zip, new, 1_796_774_400).unwrap();
+            assert_eq!(read(&root, "bin/larp.exe"), format!("MZ {new} bin/larp.exe"));
+            assert_eq!(read(&root, "bin/launch.ps1"), format!("{new} bin/launch.ps1"));
+            assert_eq!(read(&root, "bin/new.dll"), format!("{new} bin/new.dll"));
+            assert_eq!(read(&root, "new.txt"), format!("{new} new.txt"));
+            assert_eq!(read(&root, "BUILD.txt"), format!("{new} BUILD.txt"));
+            assert_eq!(read(&root, "bin/old.dll"), "old dll");
+            for (f, mine) in [
+                ("options.ini", "frame_rate = 40\r\n"),
+                ("bindings.ini", "MoveUp = Z\r\n"),
+                ("game-dir.txt", "\u{feff}D:\\Game\r\n"),
+                ("launcher.ini", "s\r\n"),
+                ("launcher-rx6800.cmd", "mine\r\n"),
+                ("bin/larp-launcher.exe", "MZ my launcher"),
+                ("cache/shaders/x", "cache"),
+                ("data/7952987A/save", "save"),
+                ("logs/play.log", "log"),
+                ("mods/m", "mod"),
+            ] {
+                assert_eq!(read(&root, f), mine, "{build:?} {f}");
+            }
+            let controls = if build == BuildId::LarpCity { "move_up = Z\r\n".to_string() } else { format!("{new} controls.ini") };
+            assert_eq!(read(&root, "controls.ini"), controls, "{build:?}");
+            let bin = root.join("bin");
+            assert!(bin.join("shader-replace").join("2222222222222222.compute.dxil").is_file());
+            assert!(bin.join("shader-replace").join("nvidia-od").join("heap-2097152").join("3333333333333333.compute.dxil").is_file());
+            assert!(!bin.join("shader-replace").join("1111111111111111.compute.dxil").exists(), "a package's set replaces the old one");
+            assert_eq!(builds::read_marker(&root), Some(builds::Marker { id: build, tag: Some(new.into()) }));
+            assert!(!root.join("updates").exists());
+            assert!(snapshot(&root).iter().all(|(n, _)| !n.ends_with(".update-old")));
+
+            assert_eq!(rollback_info(&root, build), Some(Rollback { from: new.into(), to: Some(old.into()) }));
+            roll_back(&root, build, 1_796_860_800).unwrap();
+            assert_eq!(read(&root, "bin/larp.exe"), "MZ old");
+            assert_eq!(read(&root, "bin/launch.ps1"), "old script");
+            assert!(bin.join("shader-replace").join("1111111111111111.compute.dxil").is_file());
+            assert!(!bin.join("shader-replace").join("2222222222222222.compute.dxil").exists());
+            assert_eq!(installed_tag(&root, build).as_deref(), Some(old));
+            assert!(generations(&bin, build).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_package_update_without_a_marker_starts_one_and_cannot_roll_back_past_it() {
+        let root = full_package("pkg-unknown", BuildId::LarpAmd, None);
+        let zip = package_zip(&root, BuildId::LarpAmd, "amd-4.6.1");
+        update_from_zip(&root, BuildId::LarpAmd, &zip, "amd-4.6.1", 1).unwrap();
+        assert_eq!(installed_tag(&root, BuildId::LarpAmd).as_deref(), Some("amd-4.6.1"));
+        assert!(update_from_zip(&root, BuildId::LarpAmd, &zip, "amd-4.6.1", 2).unwrap_err().contains("already installed"));
+        assert_eq!(rollback_info(&root, BuildId::LarpAmd).unwrap().to, None);
+        roll_back(&root, BuildId::LarpAmd, 3).unwrap();
+        assert_eq!(builds::read_marker(&root), Some(builds::Marker { id: BuildId::LarpAmd, tag: None }));
+        assert_eq!(read(&root, "bin/larp.exe"), "MZ old");
+    }
+
+    #[test]
+    fn a_failed_package_update_puts_everything_back() {
+        for fail_at in [Step::Backup, Step::Shaders, Step::Exe, Step::ReleaseFile] {
+            let root = full_package("pkg-fail", BuildId::LarpCity, Some("v1.2.0"));
+            let before = snapshot(&root);
+            let zip = package_zip(&root, BuildId::LarpCity, "v1.3.0");
+            let staging = root.join("updates").join("staging");
+            let contents = builds::extract_package(&zip, BuildId::LarpCity, &staging, &builds::FULL_LIMITS).unwrap();
+            let mut hook = |s: Step| if s == fail_at { Err("disk full".to_string()) } else { Ok(()) };
+            let u = PackageUpdate { root: &root, staging: &staging, build: BuildId::LarpCity, tag: "v1.3.0", contents: &contents, made: 1 };
+            let err = apply_package(&u, &mut hook).unwrap_err();
+            assert!(err.contains("previous files are back"), "{fail_at:?}: {err}");
+            assert_eq!(snapshot(&root), before, "{fail_at:?}");
+        }
+        let root = full_package("pkg-bad-zip", BuildId::LarpAmd, Some("amd-4.6"));
+        let before = snapshot(&root);
+        let z = root.parent().unwrap().join("pkg-bad-zip.zip");
+        zip_with(&z, &[("bin/larp.exe", b"MZ"), ("bin/launch.ps1", b"x"), ("evil.exe", b"x")]);
+        assert!(update_from_zip(&root, BuildId::LarpAmd, &z, "amd-4.6.1", 1).is_err());
+        assert_eq!(snapshot(&root), before);
+        assert!(!root.join("updates").exists());
+    }
+
     /// The one live check: reads the real release list, then downloads, verifies and installs
     /// the runtime release into a scratch package folder.
     #[test]
     #[ignore = "contacts api.github.com and downloads the release"]
     fn live_release_installs_into_a_scratch_package() {
-        let json = fetch_releases().unwrap();
+        let json = fetch_json(FORK.api).unwrap();
         let c = check(&json, env!("CARGO_PKG_VERSION")).unwrap();
         println!("runtime: {:?}\nlauncher: {:?}", c.runtime, c.launcher);
         let r = c.runtime.expect("a runtime release");

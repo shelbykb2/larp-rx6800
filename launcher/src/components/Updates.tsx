@@ -1,6 +1,6 @@
 import { Download, ExternalLink, RefreshCw, RotateCcw, Undo2 } from "lucide-react";
 import { useState } from "react";
-import type { Release, UpdateKind, UpdateProgress, View } from "../lib/api";
+import { BUILDS, type Release, type UpdateKind, type UpdateProgress, type View } from "../lib/api";
 import { Section, Toggle } from "./Controls";
 import { Dialog } from "./Dialog";
 
@@ -27,12 +27,12 @@ export type UpdateState = {
 
 const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
 
-function progressText(p: UpdateProgress | null) {
-  if (!p || p.phase === "downloading") return p ? `Downloading: ${mb(p.done)} of ${mb(p.total)} MB` : "Starting the download";
+export function progressText(p: UpdateProgress | null) {
+  if (!p || p.phase === "downloading") return p ? `Downloading ${p.file}: ${mb(p.done)} of ${mb(p.total)} MB` : "Starting the download";
   return p.phase === "verifying" ? "Checking the download's size and SHA-256" : "Installing";
 }
 
-function Progress({ progress }: { progress: UpdateProgress | null }) {
+export function Progress({ progress }: { progress: UpdateProgress | null }) {
   const share = progress?.phase === "downloading" && progress.total > 0 ? Math.min(1, progress.done / progress.total) : progress ? 1 : 0;
   return (
     <div className="build-progress">
@@ -150,11 +150,12 @@ export function UpdatesSection({
   const runtime = runtimeOffer(view);
   const launcher = view.launcherUpdated ? null : view.latestLauncher;
   const back = view.rollback;
+  const label = view.buildId ? BUILDS[view.buildId].label : null;
+  const description = label
+    ? `The launcher can install new ${label} releases from that project's GitHub releases, and new launcher releases from github.com/shelbykb2/larp-rx6800. It never installs anything without you pressing Update.`
+    : "This folder's build is not recognised, so the launcher offers only its own updates (from github.com/shelbykb2/larp-rx6800). It never installs anything without you pressing Update.";
   return (
-    <Section
-      title="Updates"
-      description="The launcher can install new larp-rx6800 releases from github.com/shelbykb2/larp-rx6800, and new launcher releases. It never installs anything without you pressing Update."
-    >
+    <Section title="Updates" description={description}>
       <ul className="credit-list">
         <li>
           <span>Launcher</span>
@@ -163,14 +164,18 @@ export function UpdatesSection({
             {view.launcherUpdated ? `, ${view.launcherUpdated} waiting for a restart` : launcher ? `, ${launcher.version} available` : view.checked ? ", the newest" : ""}
           </span>
         </li>
-        <li>
-          <span>Installed larp-rx6800 release</span>
-          <span>{view.installedRelease ?? "unknown (not installed by the launcher)"}</span>
-        </li>
-        <li>
-          <span>Latest larp-rx6800 release</span>
-          <span>{latest ? latest.tag : view.checked ? "none found" : "not looked for yet"}</span>
-        </li>
+        {label && (
+          <>
+            <li>
+              <span>Installed {label} release</span>
+              <span>{view.installedRelease ?? "unknown (not installed by the launcher)"}</span>
+            </li>
+            <li>
+              <span>Latest {label} release</span>
+              <span>{latest ? latest.tag : view.checked ? "none found" : "not looked for yet"}</span>
+            </li>
+          </>
+        )}
       </ul>
       <div className="button-row">
         <button type="button" className="secondary-button" disabled={checking || installing !== null} onClick={actions.check}>
@@ -191,7 +196,7 @@ export function UpdatesSection({
       <UpdateBanner {...state} />
       <Toggle
         label="Look for a new release when the launcher starts"
-        hint="One request to api.github.com at start, with nothing but a generic user agent."
+        hint="One request to api.github.com at start (two in a larp-amd or LarpCity folder), with nothing but a generic user agent."
         checked={updateCheck}
         onChange={setUpdateCheck}
       />
@@ -205,7 +210,12 @@ export function UpdatesSection({
               Put back the files that were there before {back.from}
               {back.to ? ` (${back.to})` : ""}?
             </p>
-            <p className="muted">bin\larp.exe, larp.pdb and bin\shader-replace come back from the backup the update made. The first start after it rebuilds shaders.</p>
+            <p className="muted">
+              {view.buildId === "rx6800"
+                ? "bin\\larp.exe, larp.pdb and bin\\shader-replace come back from the backup the update made."
+                : "bin\\larp.exe, larp.pdb, bin\\launch.ps1 and bin\\shader-replace come back from the backup the update made; the update's other files stay."}{" "}
+              The first start after it rebuilds shaders.
+            </p>
             <div className="button-row">
               <button
                 type="button"

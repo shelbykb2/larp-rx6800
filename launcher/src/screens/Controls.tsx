@@ -1,12 +1,20 @@
 import { useId } from "react";
 import { Choice, Section, Toggle } from "../components/Controls";
-import { BINDINGS_ONLY, enabled, keyErrors, KEYS, KEYS_NOTE, KEYS_OFF_NOTE } from "../lib/choices";
+import { BINDINGS_ONLY, enabled, F10_NOTE, gameOwnsGraphics, keyErrors, KEYS, KEYS_NOTE, KEYS_OFF_NOTE } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
-export function Controls({ choices, settings: s, set, change, locked, bindingError }: SettingsProps & { bindingError: string }) {
+export function Controls({ view, choices, settings: s, set, change, locked, bindingError }: SettingsProps & { bindingError: string }) {
   const on = enabled(choices).keys;
   const errors = keyErrors(choices);
   const base = useId();
+  if (gameOwnsGraphics(view))
+    return (
+      <div className="page">
+        <p className="page-intro">
+          {F10_NOTE} Its own keys file is controls.ini in the package folder: controls.example.ini there shows how to write one.
+        </p>
+      </div>
+    );
   return (
     <fieldset className="page lock" disabled={locked}>
       <Section title="Input">

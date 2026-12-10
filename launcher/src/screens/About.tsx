@@ -3,7 +3,7 @@ import { ExternalLink } from "lucide-react";
 import { Section } from "../components/Controls";
 import { UpdatesSection, type UpdateState } from "../components/Updates";
 import { Wordmark } from "../components/Wordmark";
-import type { View } from "../lib/api";
+import { BUILDS, type View } from "../lib/api";
 import { LARP, LARP_AMD, LEILA, THIS_FORK } from "../lib/links";
 
 function Link({ href, children }: { href: string; children: React.ReactNode }) {
@@ -36,30 +36,37 @@ export function About({
         <div>
           <strong>larp-rx6800 launcher</strong>
           <span>
-            Launcher {view.appVersion || "unknown"}
-            {view.build ? ` / build ${view.build}` : ""}
+            Launcher {view.appVersion || "unknown"} / {view.buildId ? `${BUILDS[view.buildId].label} folder` : "build not recognised"}
+            {view.build ? ` / ${view.build}` : ""}
           </span>
         </div>
       </div>
       <Section title="What this is">
         <p className="body-text">
-          larp-rx6800 is a fork of larp-amd, which runs an Xbox Series title on Windows. It is tuned for AMD Radeon RX 6000 cards. This launcher sets its
-          options, the game's settings and your keys, and starts the game as a Series X or Series S.
+          larp runs an Xbox Series title on Windows. This launcher comes with larp-rx6800, a personal fork of larp-amd tuned on one Radeon RX 6800, and can also
+          install and start larp-amd and LarpCity: three separate projects by different people (Builds tab). It sets the folder's options, the game's settings
+          and your keys where that build takes them from the launcher, and starts the game as a Series X or Series S.
         </p>
+        {!view.buildId && (
+          <p className="body-text muted">
+            The build in this folder is not recognised (no bin\launcher-build.txt, and its files match none of the three). The launcher treats it like larp-amd and
+            offers no update for it.
+          </p>
+        )}
       </Section>
       <UpdatesSection state={updates} checking={checking} checkError={checkError} updateCheck={updateCheck} setUpdateCheck={setUpdateCheck} />
       <Section title="Credits">
         <ul className="credit-list">
           <li>
-            <span>larp, by LarpCity</span>
+            <span>larp and the LarpCity builds, by the LarpCity project (GPL-3.0)</span>
             <Link href={LARP}>github.com/larpcity/larp</Link>
           </li>
           <li>
-            <span>larp-amd, by iceboerg00</span>
+            <span>larp-amd, by iceboerg00 (GPL-3.0)</span>
             <Link href={LARP_AMD}>github.com/iceboerg00/larp-amd</Link>
           </li>
           <li>
-            <span>This fork, larp-rx6800</span>
+            <span>larp-rx6800 and this launcher, a fork of larp-amd (GPL-3.0)</span>
             <Link href={THIS_FORK}>github.com/shelbykb2/larp-rx6800</Link>
           </li>
           <li>
@@ -71,7 +78,8 @@ export function About({
       <Section title="License">
         <p className="body-text">GPL-3.0-or-later.</p>
         <p className="body-text muted">
-          Not affiliated with or endorsed by AMD, Microsoft, Rockstar Games or Take-Two. The game is not included: use your own copy.
+          Not affiliated with or endorsed by AMD, Microsoft, Rockstar Games or Take-Two. Not affiliated with or endorsed by NVIDIA, LarpCity or larp-amd either:
+          their builds are downloaded unmodified from their own GitHub release pages. The game is not included: use your own copy.
         </p>
       </Section>
     </div>

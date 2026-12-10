@@ -1,5 +1,9 @@
 use serde::Serialize;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use windows::core::PCWSTR;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
@@ -102,8 +106,43 @@ pub fn specs() -> Specs {
     Specs { card: card(), cpu: cpu_name(), ram_gb, commit_gb, os: os_name() }
 }
 
+/// `major.minor.patch` of an exe's version resource (Tauri writes the app's version there).
+pub fn exe_version(exe: &Path) -> Option<(u64, u64, u64)> {
+    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let name = PCWSTR(wide.as_ptr());
+    let size = unsafe { GetFileVersionInfoSizeW(name, None) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    unsafe { GetFileVersionInfoW(name, None, size, data.as_mut_ptr().cast()) }.ok()?;
+    let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    let root: Vec<u16> = "\\".encode_utf16().chain(Some(0)).collect();
+    if !unsafe { VerQueryValueW(data.as_ptr().cast(), PCWSTR(root.as_ptr()), &mut info, &mut len) }.as_bool() || info.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let fixed = unsafe { &*(info as *const VS_FIXEDFILEINFO) };
+    Some((u64::from(fixed.dwFileVersionMS >> 16), u64::from(fixed.dwFileVersionMS & 0xffff), u64::from(fixed.dwFileVersionLS >> 16)))
+}
+
 /// The local time as `yyyyMMdd-HHmmss`.
 pub fn stamp() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_an_exes_version() {
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        assert!(exe_version(cmd).is_some_and(|v| v.0 >= 6));
+        assert_eq!(exe_version(Path::new(r"C:\no\such.exe")), None);
+        let root = crate::ini::tests::temp_root("version");
+        std::fs::write(root.join("plain.exe"), b"MZ not really").unwrap();
+        assert_eq!(exe_version(&root.join("plain.exe")), None);
+    }
 }
