@@ -1001,6 +1001,8 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+pub use make::{Preloaded, preload};
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

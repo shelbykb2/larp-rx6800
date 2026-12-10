@@ -554,6 +554,30 @@ button:disabled {
   color: #ffd4d8;
 }
 
+.update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.update-offer {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.update-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.update-text .build-progress {
+  margin-top: 6px;
+}
 /* Home */
 .glow-card {
   position: relative;
@@ -635,6 +659,53 @@ button:disabled {
 }
 .start-button.stop:hover {
   background: var(--hover);
+}
+.build-progress {
+  margin-top: 16px;
+}
+.build-bar {
+  height: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.build-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease-out;
+}
+.build-count {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+}
+.build-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-top: 16px;
+}
+.build-row > .secondary-button {
+  flex-shrink: 0;
+}
+.build-text {
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--fg-muted);
+  padding-top: 1px;
+}
+.build-result {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.build-result.ok {
+  color: var(--success);
+}
+.build-result.bad {
+  color: var(--error);
 }
 .card-line {
   font-size: 13px;

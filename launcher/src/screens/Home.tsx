@@ -1,12 +1,14 @@
-import { Download, FileArchive, FolderOpen, FolderSearch, Play, Square, Upload, Wand2 } from "lucide-react";
+import { Cpu, Download, FileArchive, FolderOpen, FolderSearch, Play, Square, Upload, Wand2 } from "lucide-react";
 import { Choice, Section, Toggle } from "../components/Controls";
 import { GlowCard } from "../components/GlowCard";
-import type { Status } from "../lib/api";
+import { UpdateBanner, type UpdateState } from "../components/Updates";
+import type { Progress, Status } from "../lib/api";
 import { noMeshShaders, RECOMMEND_NOTE, summary } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
 export type HomeActions = {
   start: () => void;
+  build: () => void;
   stop: () => void;
   browse: () => void;
   recommend: () => void;
@@ -15,6 +17,32 @@ export type HomeActions = {
   openLogs: () => void;
   zipLogs: () => void;
 };
+
+const BUILD_NOTE =
+  "Does the long first-start work ahead of time. It uses the graphics card fully for about a quarter of an hour; worth doing after updating the build or the graphics driver.";
+
+function BuildProgress({ progress }: { progress?: Progress }) {
+  const share = progress && progress.total > 0 ? Math.min(1, progress.finished / progress.total) : 0;
+  return (
+    <div className="build-progress">
+      <div
+        className="build-bar"
+        role="progressbar"
+        aria-label="Shader build"
+        aria-valuemin={0}
+        aria-valuemax={progress?.total ?? 0}
+        aria-valuenow={progress?.finished ?? 0}
+      >
+        <span style={{ width: `${share * 100}%` }} />
+      </div>
+      <p className="build-count">
+        {progress
+          ? `${progress.finished.toLocaleString()} of ${progress.total.toLocaleString()} · it moves in bursts, and pauses of a few minutes are normal`
+          : "larp.exe is reading the list of shaders"}
+      </p>
+    </div>
+  );
+}
 
 export function Home({
   view,
@@ -25,17 +53,36 @@ export function Home({
   locked,
   status,
   starting,
+  canBuild,
+  buildResult,
   recommendNote,
   browseError,
   actions,
-}: SettingsProps & { status: Status; starting: boolean; recommendNote: string; browseError: string; actions: HomeActions }) {
+  updates,
+}: SettingsProps & {
+  status: Status;
+  starting: "game" | "build" | null;
+  /** undefined while larp.exe is being asked; null if it could not be. */
+  canBuild: boolean | null | undefined;
+  buildResult: Status | null;
+  recommendNote: string;
+  browseError: string;
+  actions: HomeActions;
+  updates: UpdateState;
+}) {
+  const updating = updates.installing !== null || view.updating;
   const running = status.state === "running";
+  const building = status.state === "building";
   const card = view.card;
-  const title = running ? "Running" : starting ? "Starting" : !view.gameFound ? "Choose the game's folder" : "Ready to play";
+  const title = running ? "Running" : building ? "Building shaders" : starting ? "Starting" : !view.gameFound ? "Choose the game's folder" : "Ready to play";
   const line = running
     ? status.message || "The game is running."
+    : building
+      ? "larp.exe is building the shaders and pipelines of earlier runs; the game does not start. Stop keeps what is built so far."
     : starting
-      ? "Saving the settings and starting the game."
+      ? starting === "build"
+        ? "Saving the settings and starting the shader build."
+        : "Saving the settings and starting the game."
       : !view.packageOk
         ? "The launcher is not in the larp package folder."
         : !view.gameFound
@@ -58,6 +105,8 @@ export function Home({
         </div>
       )}
 
+      <UpdateBanner {...updates} />
+
       <GlowCard className="hero">
         <div className="hero-body">
           <div>
@@ -67,15 +116,36 @@ export function Home({
               {line}
             </p>
           </div>
-          {running ? (
+          {running || building ? (
             <button type="button" className="start-button stop" onClick={actions.stop}>
               <Square size={16} fill="currentColor" aria-hidden="true" /> Stop
             </button>
           ) : (
-            <button type="button" className="start-button" disabled={!view.packageOk || !view.gameFound || starting} onClick={actions.start}>
-              <Play size={18} fill="currentColor" aria-hidden="true" /> {starting ? "Starting" : "Start"}
+            <button type="button" className="start-button" disabled={!view.packageOk || !view.gameFound || starting !== null || updating} onClick={actions.start}>
+              <Play size={18} fill="currentColor" aria-hidden="true" /> {starting === "game" ? "Starting" : "Start"}
             </button>
           )}
+        </div>
+        {building && <BuildProgress progress={status.progress} />}
+        <div className="build-row">
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={!view.packageOk || !view.gameFound || canBuild !== true || running || building || starting !== null || updating}
+            onClick={actions.build}
+          >
+            <Cpu size={14} aria-hidden="true" /> {building || starting === "build" ? "Building shaders" : "Build shaders"}
+          </button>
+          <div className="build-text">
+            <p>{BUILD_NOTE}</p>
+            {canBuild === false && <p className="build-result bad">Needs a newer larp.exe: this one cannot build shaders without starting the game.</p>}
+            {canBuild === null && view.packageOk && <p className="build-result bad">Could not ask bin\larp.exe whether it can build shaders.</p>}
+            {buildResult && !building && (
+              <p className={`build-result ${buildResult.state === "error" ? "bad" : "ok"}`} role="status">
+                {buildResult.message}
+              </p>
+            )}
+          </div>
         </div>
         <p className="hero-summary">{summary(choices)}</p>
       </GlowCard>
@@ -133,8 +203,8 @@ export function Home({
 
       <Section title="Start">
         <p className="body-text">
-          Press Start. The first start after an update builds the shaders once, which takes a while; later starts take seconds. In the game: F10 opens the
-          graphics settings (the same as the Graphics tab), F9 shows the frame rate and memory use.
+          Press Start. The first start after an update builds the shaders once, which takes a while; later starts take seconds. Build shaders does that work
+          without starting the game. In the game: F10 opens the graphics settings (the same as the Graphics tab), F9 shows the frame rate and memory use.
         </p>
         <p className="body-text">
           Something goes wrong? Open the Problems tab: each fix there says which symptom it is for. For a bug report press "Zip logs for a report" and attach

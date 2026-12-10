@@ -911,6 +911,17 @@ pub(crate) fn end() {
     say("the end");
 }
 
+/// At the end of a preload (`super::make::preload`): waits for as long as
+/// the writer's queue holds anything, then says the counts. Whether no
+/// entry failed to be written since the start.
+pub(crate) fn wait_written() -> bool {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    say("the end of a preload");
+    COUNTS.write_failed.load(Relaxed) == 0
+}
+
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {

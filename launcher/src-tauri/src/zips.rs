@@ -224,6 +224,8 @@ mod tests {
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::write(root.join("logs").join("play.log"), b"C:\\Users\\pat\\x /Users/pat/y \xff Users\\patty").unwrap();
         std::fs::write(root.join("logs").join("notes.txt"), "no").unwrap();
+        std::fs::write(root.join("logs").join(crate::shaders::BUILD_LOG), "preload: nothing listed").unwrap();
+        std::fs::write(root.join("logs").join(crate::shaders::ASIDE), "set aside during a build").unwrap();
         for dir in ["data/7952987A", "data/other"] {
             let d = ini::path(&root, dir);
             std::fs::create_dir_all(&d).unwrap();
@@ -231,7 +233,7 @@ mod tests {
         }
         let zip = zip_logs(&root, "pat", "20261209-101010").unwrap();
         assert_eq!(zip, root.join("larp-logs-20261209-101010.zip"));
-        assert_eq!(names(&zip), ["logs/play.log", "data/7952987A/settings.ini", "data/other/settings.ini"]);
+        assert_eq!(names(&zip), ["logs/play.log", "logs/shader-build.log", "data/7952987A/settings.ini", "data/other/settings.ini"]);
         let mut z = ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
         let mut text = Vec::new();
         z.by_name("logs/play.log").unwrap().read_to_end(&mut text).unwrap();

@@ -184,25 +184,43 @@ pub fn set_bindings(lines: &mut Vec<String>, values: &Map) {
     }
 }
 
+fn launcher_switch(lines: &[String], key: &str) -> Option<bool> {
+    let value = lines.iter().skip(1).find(|l| is_key_line(l, key)).and_then(|l| l.split_once('='))?.1.trim().to_string();
+    Some(value.eq_ignore_ascii_case("on"))
+}
+
 /// launcher.ini: line 1 is the console (`x` or `s`), a later line `intro = on|off`.
 pub fn parse_launcher(lines: &[String]) -> (String, bool) {
     let console = match lines.first().map(|l| l.trim().to_lowercase()) {
         Some(c) if c == "s" => "s",
         _ => "x",
     };
-    let intro = lines.iter().skip(1).find(|l| is_key_line(l, "intro")).and_then(|l| l.split_once('=')).is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("on"));
-    (console.into(), intro)
+    (console.into(), launcher_switch(lines, "intro").unwrap_or(false))
 }
 
-pub fn set_launcher(lines: &mut Vec<String>, console: &str, intro: bool) {
+/// launcher.ini's `update_check = on|off`: whether the launcher looks for a new release when it
+/// starts. On unless the line says off.
+pub fn parse_update_check(lines: &[String]) -> bool {
+    launcher_switch(lines, "update_check").unwrap_or(true)
+}
+
+fn set_launcher_switch(lines: &mut Vec<String>, key: &str, on: bool) {
+    let set = format!("{key} = {}", if on { "on" } else { "off" });
+    match lines.iter().skip(1).position(|l| is_key_line(l, key)) {
+        Some(at) => lines[at + 1] = set,
+        None => lines.push(set),
+    }
+}
+
+/// A missing `update_check` line is only added to say off, so files stay as they were.
+pub fn set_launcher(lines: &mut Vec<String>, console: &str, intro: bool, update_check: bool) {
     if lines.is_empty() {
         lines.push(String::new());
     }
     lines[0] = console.into();
-    let set = format!("intro = {}", if intro { "on" } else { "off" });
-    match lines.iter().skip(1).position(|l| is_key_line(l, "intro")) {
-        Some(at) => lines[at + 1] = set,
-        None => lines.push(set),
+    set_launcher_switch(lines, "intro", intro);
+    if !update_check || lines.iter().skip(1).any(|l| is_key_line(l, "update_check")) {
+        set_launcher_switch(lines, "update_check", update_check);
     }
 }
 
@@ -276,10 +294,14 @@ pub fn write_bindings(root: &Path, values: &Map) -> Result<(), String> {
     store(&file, &f.lines, false)
 }
 
-pub fn write_launcher(root: &Path, console: &str, intro: bool) -> Result<(), String> {
+pub fn read_update_check(root: &Path) -> bool {
+    parse_update_check(&load(&path(root, LAUNCHER)).lines)
+}
+
+pub fn write_launcher(root: &Path, console: &str, intro: bool, update_check: bool) -> Result<(), String> {
     let file = path(root, LAUNCHER);
     let mut f = load(&file);
-    set_launcher(&mut f.lines, console, intro);
+    set_launcher(&mut f.lines, console, intro, update_check);
     store(&file, &f.lines, false)
 }
 
@@ -411,17 +433,32 @@ pub mod tests {
     fn launcher_ini_round_trip() {
         let root = temp_root("launcher");
         assert_eq!(read_launcher(&root), None);
-        write_launcher(&root, "s", true).unwrap();
+        assert!(read_update_check(&root));
+        write_launcher(&root, "s", true, true).unwrap();
         assert_eq!(std::fs::read_to_string(path(&root, LAUNCHER)).unwrap(), "s\r\nintro = on\r\n");
         assert_eq!(read_launcher(&root), Some(("s".into(), true)));
 
         std::fs::write(path(&root, LAUNCHER), "X\r\n; mine\r\nIntro = ON\r\n").unwrap();
         assert_eq!(read_launcher(&root), Some(("x".into(), true)));
-        write_launcher(&root, "x", false).unwrap();
+        write_launcher(&root, "x", false, true).unwrap();
         assert_eq!(std::fs::read_to_string(path(&root, LAUNCHER)).unwrap(), "x\r\n; mine\r\nintro = off\r\n");
 
         std::fs::write(path(&root, LAUNCHER), "s").unwrap();
         assert_eq!(read_launcher(&root), Some(("s".into(), false)));
+        assert!(read_update_check(&root));
+    }
+
+    #[test]
+    fn the_update_check_line_sits_beside_the_console_and_intro() {
+        let root = temp_root("launcher-update");
+        std::fs::write(path(&root, LAUNCHER), "s\r\n").unwrap();
+        write_launcher(&root, "s", false, false).unwrap();
+        assert_eq!(std::fs::read_to_string(path(&root, LAUNCHER)).unwrap(), "s\r\nintro = off\r\nupdate_check = off\r\n");
+        assert_eq!(read_launcher(&root), Some(("s".into(), false)));
+        assert!(!read_update_check(&root));
+        write_launcher(&root, "x", true, true).unwrap();
+        assert_eq!(std::fs::read_to_string(path(&root, LAUNCHER)).unwrap(), "x\r\nintro = on\r\nupdate_check = on\r\n");
+        assert!(read_update_check(&root));
     }
 
     #[test]
