@@ -144,6 +144,29 @@ export default function App() {
     };
   }, [adopt, askCanBuild]);
 
+  // A minimised WebView2 window can miss the event that ends a run, which would leave the launcher
+  // locked: the backend's own state is asked while a run shows.
+  const busy = status.state === "running" || status.state === "building";
+  useEffect(() => {
+    if (!busy) return;
+    const t = window.setInterval(() => {
+      api
+        .state()
+        .then((v) => {
+          if (v.running || v.building) return;
+          setStatus((s) => {
+            if (s.state !== "running" && s.state !== "building") return s;
+            return { state: "idle", message: s.state === "building" ? "The shader build ended. Its log is logs\\shader-build.log." : "Ready" };
+          });
+          setStarting(null);
+          adopt(v);
+          askCanBuild();
+        })
+        .catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(t);
+  }, [busy, adopt, askCanBuild]);
+
   useEffect(() => {
     if (!notice || notice.error) return;
     const t = window.setTimeout(() => setNotice(null), 4000);
