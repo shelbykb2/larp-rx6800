@@ -34,7 +34,8 @@ export type SelectKey =
   | "heap"
   | "fsrVersion"
   | "threads"
-  | "waves";
+  | "waves"
+  | "budget";
 
 export type Choices = Record<SelectKey, string> & {
   intro: boolean;
@@ -84,6 +85,7 @@ export const BINDINGS_ONLY = {
   label: "Only these keys (turn off the built-in extra keys)",
   hint: "larp also has extra keys of its own; tick this when they get in the way of yours.",
 };
+export const CITY_RECOMMEND_NOTE = "Sets the console for your card's video memory and 60 frames a second.";
 export const RECOMMEND_NOTE =
   "Sets the console, texture detail, upscaler, frame generation and low latency for your card, and every fix on the Problems tab back to its default. Fine-tune afterwards on the Graphics and Controls tabs.";
 
@@ -131,6 +133,10 @@ const META: Record<SelectKey, { label: string; hint: string }> = {
     hint: "How many CPU threads build the shaders at the first start. For: a crash while the shaders are built (amdxc64 in the log): try Fewer.",
   },
   waves: { label: "Shader wave width", hint: "Keep Auto. A change builds all shaders again." },
+  budget: {
+    label: "Stream budget",
+    hint: "The game's memory for streamed textures and geometry. Lower it when the card's memory fills (the VRAM row of F9): the game drops texture detail to fit. Too low and textures load and drop in turn.",
+  },
 };
 
 const o = (label: string, value: string): Option => ({ label, value });
@@ -211,8 +217,16 @@ function baseChoices(vendor: Vendor): Record<SelectKey, Option[]> {
     fsrVersion: [o("Auto (3.1 with AMD's swap chain)", "default"), o("3.1", "3.1"), o("4.0 (RX 9000, untested)", "4.0")],
     threads: [o("Max (default; all of the CPU)", "max"), o("Fewer (3/4 of the CPU, at most 8 on AMD)", "default")],
     waves: [o("Auto", "default"), o("32", "32"), o("64", "64")],
+    budget: [o("The game's (default)", "default"), o("5000 MB", "5000"), o("4000 MB", "4000"), o("3000 MB", "3000"), o("2000 MB", "2000")],
   };
 }
+
+/** LarpCity's launch.ps1 reads only frame_rate (30, 40 or 60) and stream_budget from options.ini; the rest is set in the game (F10). */
+export const gameOwnsGraphics = (view: View) => view.buildId === "larpcity";
+const CITY_RATES = ["30", "40", "60"];
+const BUDGET = /^(default|[1-9][0-9]{0,6})$/;
+export const F10_NOTE =
+  "LarpCity sets the upscaler, frame generation, low latency, the other graphics settings and the keys in the game: press F10 there. They are kept in its data folder, so this launcher leaves them alone.";
 
 const vendorOf = (view: View): Vendor => view.card?.vendor ?? "Other";
 const ownUpscaler = (v: Vendor) => (v === "NVIDIA" ? "dlss" : "fsr");
@@ -328,6 +342,8 @@ export function fromView(view: View): Choices {
     fsrVersion: canon("fsrVersion", opt("fsr_fg_version", "default")),
     threads: canon("threads", opt("compile_threads", "max")),
     waves: canon("waves", opt("wave_lanes", "default")),
+    budget: canon("budget", BUDGET.test(opt("stream_budget", "default")) ? opt("stream_budget", "default") : "default"),
+    ...(gameOwnsGraphics(view) ? { rate: opts.frame_rate && CITY_RATES.includes(opts.frame_rate) ? opts.frame_rate : "60" } : {}),
   };
 }
 
@@ -349,6 +365,14 @@ export function keyErrors(choices: Choices): Record<string, string> {
 
 /** The maps to save, as `Save-Choices` writes them. A key box with a mistake in it is left as the file has it. */
 export function toSave(choices: Choices, view: View): Save {
+  const console = choices.console === "s" ? "s" : "x";
+  if (gameOwnsGraphics(view)) {
+    const options = {
+      frame_rate: CITY_RATES.includes(choices.rate) ? choices.rate : "60",
+      stream_budget: BUDGET.test(choices.budget) ? choices.budget : "default",
+    };
+    return { console, intro: choices.intro, updateCheck: choices.updateCheck, options, settings: {}, bindings: {} };
+  }
   const vendor = vendorOf(view);
   const fg = choices.framegen;
 
@@ -404,7 +428,7 @@ export function toSave(choices: Choices, view: View): Save {
     language: choices.language,
   };
 
-  return { console: choices.console === "s" ? "s" : "x", intro: choices.intro, updateCheck: choices.updateCheck, options, settings, bindings };
+  return { console, intro: choices.intro, updateCheck: choices.updateCheck, options, settings, bindings };
 }
 
 export type Changed = "upscaler" | "framegen" | "mouse" | "start";
@@ -430,8 +454,12 @@ export function enabled(choices: Choices) {
   return { mode: upscaled, sharpening: upscaled, proxy: fsr, fsrVersion: fsr, keys: choices.mouse === "on" };
 }
 
-export function summary(choices: Choices): string {
+export function summary(choices: Choices, view: View): string {
   const console = choices.console === "s" ? "Xbox Series S" : "Xbox Series X";
+  if (gameOwnsGraphics(view)) {
+    const budget = choices.budget === "default" ? "the game's stream budget" : `a ${choices.budget} MB stream budget`;
+    return `Starts as ${console}, ${choices.rate} frames a second, ${budget}. The rest is set in the game with F10.`;
+  }
   const res = choices.resolution === "default" ? "the game's resolution" : choices.resolution;
   const display = choices.display === "on" ? "borderless" : "window";
   const up = choices.upscaler;
@@ -471,6 +499,7 @@ export function resetProblems(choices: Choices): Choices {
 export function recommended(view: View, choices: Choices): Choices {
   const vendor = vendorOf(view);
   const vram = view.card?.vramGb ?? 0;
+  if (gameOwnsGraphics(view)) return { ...choices, console: vram === 0 || vram >= 11 ? "x" : "s", rate: "60" };
   const lists = settingsFor(view, choices);
   const next: Choices = resetProblems({
     ...choices,
@@ -490,6 +519,7 @@ export function recommendedNote(view: View, choices: Choices): string {
   const s = settingsFor(view, choices);
   const vram = view.card?.vramGb ?? 0;
   const memory = vram ? `${vram} GB` : "unknown video memory";
+  if (gameOwnsGraphics(view)) return `Set for ${view.card?.name ?? "unknown"} (${memory}): ${labelOf(s.console, choices.console)}, 60 frames a second.`;
   let fgText = labelOf(s.framegen, choices.framegen);
   if (choices.framegen.startsWith("fsr") && choices.proxy === "on") fgText = "FSR 2x through AMD's swap chain";
   return `Set for ${view.card?.name ?? "unknown"} (${memory}): ${labelOf(s.console, choices.console)}, textures ${choices.texture}, ${labelOf(

@@ -3,7 +3,8 @@
 use crate::shaders::{self, Outcome, PRELOAD_ENV};
 use crate::zips::scrub;
 use serde::Serialize;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -52,10 +53,12 @@ enum Active {
     Build(u32),
     Clearing,
     Updating,
+    /// Installing another build, or switching to one.
+    Installing,
 }
 
-/// What the package is busy with: the game, a shader build, clearing the cache or an update, one
-/// at a time.
+/// What the package is busy with: the game, a shader build, clearing the cache, an update or a
+/// build install, one at a time.
 #[derive(Default)]
 pub struct Runner {
     active: Mutex<Option<Active>>,
@@ -72,8 +75,9 @@ impl Runner {
         matches!(*self.active.lock().unwrap(), Some(Active::Build(_)))
     }
 
+    /// An update, a roll back, a build install or a switch.
     pub fn updating(&self) -> bool {
-        matches!(*self.active.lock().unwrap(), Some(Active::Updating))
+        matches!(*self.active.lock().unwrap(), Some(Active::Updating | Active::Installing))
     }
 
     fn claim(self: &Arc<Self>, what: Active) -> Result<BusyGuard, String> {
@@ -92,6 +96,11 @@ impl Runner {
     pub fn claim_updating(self: &Arc<Self>) -> Result<BusyGuard, String> {
         self.claim(Active::Updating)
     }
+
+    /// Holds the runner busy until the returned guard is dropped.
+    pub fn claim_installing(self: &Arc<Self>) -> Result<BusyGuard, String> {
+        self.claim(Active::Installing)
+    }
 }
 
 pub struct BusyGuard(Arc<Runner>);
@@ -109,6 +118,7 @@ fn idle(active: &Option<Active>) -> Result<(), String> {
         Some(Active::Build(_)) => Err("Shaders are being built: stop that first.".into()),
         Some(Active::Clearing) => Err("The shader cache is being cleared.".into()),
         Some(Active::Updating) => Err("An update is being installed.".into()),
+        Some(Active::Installing) => Err("A build is being installed.".into()),
     }
 }
 
@@ -192,17 +202,38 @@ where
     runner.stopping.store(false, Ordering::SeqCst);
     drop(active);
     emit(Status::game("running", "Starting the game".into()));
-    std::thread::spawn(move || watch(emit, runner, child));
+    let logs = root.join("logs");
+    std::thread::spawn(move || watch(emit, runner, child, logs));
     Ok(())
 }
 
-fn watch(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child) {
+/// launch.ps1 sends larp.exe's error output to logs\play.log.err and appends it to play.log when
+/// larp.exe ends. Stop ends the script first, so the launcher does that step in its place.
+fn join_error_log(logs: &Path) {
+    let err = logs.join(shaders::PLAY_LOG_ERR);
+    // larp.exe's handles can outlive a `taskkill /T` by a moment.
+    for _ in 0..30 {
+        let Ok(bytes) = std::fs::read(&err) else { return };
+        let appended = OpenOptions::new().append(true).create(true).open(logs.join(shaders::PLAY_LOG)).and_then(|mut log| log.write_all(&bytes));
+        if appended.is_ok() && std::fs::remove_file(&err).is_ok() {
+            return;
+        }
+        if appended.is_ok() {
+            let _ = std::fs::write(&err, b"");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn watch(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child, logs: PathBuf) {
     let errors = keep_stderr(&mut child);
     if let Some(stdout) = child.stdout.take() {
         each_line(stdout, |line| emit(Status::game("running", scrub(line.trim()))));
     }
     let status = child.wait();
     let errors = errors.join().unwrap_or_default();
+    join_error_log(&logs);
     *runner.active.lock().unwrap() = None;
     let (state, message) = if runner.stopping.swap(false, Ordering::SeqCst) {
         ("idle", "Stopped".to_string())
@@ -281,6 +312,7 @@ fn watch_build(emit: impl Fn(Status), runner: Arc<Runner>, mut child: Child, log
         outcome.take(&line, now);
     }
     outcome.take(&follower.rest(), now);
+    join_error_log(&logs);
     let restored = shaders::restore(&logs);
     let stopped = runner.stopping.swap(false, Ordering::SeqCst);
     let (state, mut message) = match (outcome.end.as_ref().and_then(shaders::end_message), stopped, status) {
@@ -360,6 +392,23 @@ mod tests {
         let last = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!((last.state, last.message.as_str()), ("idle", "Stopped"));
         assert!(!runner.running());
+    }
+
+    #[test]
+    fn stop_joins_the_error_log_the_script_left() {
+        let root = temp_root("stop-err");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let script = "$logs = Join-Path (Split-Path -Parent $PSScriptRoot) 'logs'\r\nNew-Item -ItemType Directory -Force $logs | Out-Null\r\nSet-Content (Join-Path $logs 'play.log') 'out'\r\nSet-Content (Join-Path $logs 'play.log.err') 'err'\r\nWrite-Host up\r\nStart-Sleep -Seconds 60\r\n";
+        std::fs::write(root.join("bin").join("launch.ps1"), script).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let runner = Arc::new(Runner::default());
+        start(move |s| tx.send(s).unwrap(), &root, runner.clone(), "x", false).unwrap();
+        while rx.recv_timeout(Duration::from_secs(30)).unwrap().message != "up" {}
+        stop(&runner);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap().message, "Stopped");
+        let log = std::fs::read_to_string(root.join("logs").join("play.log")).unwrap();
+        assert!(log.contains("out") && log.contains("err"), "{log:?}");
+        assert!(!root.join("logs").join("play.log.err").exists());
     }
 
     fn run_stub(script: &str, console: &str, intro: bool) -> (Vec<Status>, Arc<Runner>) {
@@ -509,6 +558,19 @@ mod tests {
         assert!(start(|_| {}, &temp_root("updating"), runner.clone(), "x", false).is_err());
         drop(guard);
         assert!(runner.claim_updating().is_ok());
+    }
+
+    #[test]
+    fn installing_holds_the_runner() {
+        let runner = Arc::new(Runner::default());
+        let guard = runner.claim_installing().unwrap();
+        assert!(runner.updating());
+        assert!(runner.claim_clearing().is_err() && runner.claim_updating().is_err() && runner.claim_installing().is_err());
+        assert!(start(|_| {}, &temp_root("installing"), runner.clone(), "x", false).is_err());
+        drop(guard);
+        let clearing = runner.claim_clearing().unwrap();
+        assert!(runner.claim_installing().is_err());
+        drop(clearing);
     }
 
     #[test]

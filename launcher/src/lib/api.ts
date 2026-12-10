@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+/** The three builds: separate projects by different people. */
+export type BuildId = "rx6800" | "larp-amd" | "larpcity";
+
 export type Card = { name: string; vendor: "AMD" | "NVIDIA" | "Intel" | "Other"; vramGb: number; driver: string };
 
 /** The package folder as the files in it stand: the launcher derives every choice from these. */
@@ -10,6 +13,10 @@ export type View = {
   packageOk: boolean;
   /** First line of BUILD.txt, or "". */
   build: string;
+  /** The build the folder holds (bin\launcher-build.txt, else guessed from its files); null when not recognised. */
+  buildId: BuildId | null;
+  /** bin\launcher-build.txt exists. */
+  buildMarker: boolean;
   appVersion: string;
   gameDir: string | null;
   /** game_scarlett_master.exe is in gameDir. */
@@ -35,17 +42,17 @@ export type View = {
   running: boolean;
   /** larp.exe is building shaders without the game. */
   building: boolean;
-  /** A runtime or launcher update, or a roll back, is being installed. */
+  /** A runtime or launcher update, a roll back, a build install or a switch is under way. */
   updating: boolean;
   /** launcher.ini's update_check: look for a new release when the launcher starts. */
   updateCheck: boolean;
-  /** The runtime release tag in bin\rx6800-release.txt; null when unknown (never updated by the launcher). */
+  /** The installed release of the folder's build: rx6800's from bin\rx6800-release.txt, the others' from bin\launcher-build.txt; null when unknown. */
   installedRelease: string | null;
   /** What Roll back would restore; null when there is no backup of the installed release. */
   rollback: Rollback | null;
   /** The releases have been looked at in this run; the two below are null until then. */
   checked: boolean;
-  /** The newest runtime (rx6800-*) release, whether or not it is installed. */
+  /** The newest release of the folder's build (rx6800-*, amd-* or LarpCity's UPDATE zip), whether or not it is installed; null for an unknown build. */
   latestRuntime: Release | null;
   /** The newest launcher release above appVersion. */
   latestLauncher: Release | null;
@@ -55,12 +62,12 @@ export type View = {
   selfUpdate: boolean;
 };
 
-/** A release on github.com/shelbykb2/larp-rx6800. */
+/** A release of one of the three projects. */
 export type Release = {
   tag: string;
-  /** The tag without rx6800- or launcher-. */
+  /** The tag without its prefix (rx6800-, launcher-, amd-, v). */
   version: string;
-  /** https://github.com/shelbykb2/larp-rx6800/releases/tag/<tag> */
+  /** https://github.com/<owner>/<repo>/releases/tag/<tag> */
   pageUrl: string;
   asset: string;
   size: number;
@@ -72,7 +79,30 @@ export type Release = {
 export type Rollback = { from: string; to: string | null };
 
 export type UpdateKind = "runtime" | "launcher";
-export type UpdateProgress = { kind: UpdateKind; phase: "downloading" | "verifying" | "installing"; done: number; total: number };
+/** `file`: the zip being downloaded. */
+export type UpdateProgress = { kind: UpdateKind | "build"; phase: "downloading" | "verifying" | "installing"; done: number; total: number; file: string };
+
+/** One build on the Builds tab. */
+export type BuildEntry = {
+  id: BuildId;
+  label: string;
+  projectUrl: string;
+  /** What an install puts in: rx6800's release, larp-amd's zip, LarpCity's FULL zip. */
+  latest: Release | null;
+  /** rx6800 only: the larp-amd release it is laid over. */
+  base: Release | null;
+  /** Bytes an install downloads. */
+  downloadSize: number | null;
+  /** The folder holding it, user name taken out; null when not installed. */
+  installedAt: string | null;
+  /** This launcher runs from that folder. */
+  current: boolean;
+  /** Where an install would go. */
+  target: string | null;
+  /** Why its releases could not be read (rate limit, offline). */
+  error: string | null;
+};
+export type BuildsView = { entries: BuildEntry[]; suggested: BuildId | null };
 
 /** Every map holds only the keys to set; lines for other keys, and all comments, are kept. */
 export type Save = {
@@ -122,11 +152,34 @@ export const api = {
   rollBack: () => invoke<string>("roll_back"),
   /** After a launcher update: starts the new exe and closes this one. */
   restartLauncher: () => invoke<void>("restart_launcher"),
+  /** The installed builds and their releases; asks api.github.com only for what this run has not asked, or everything again with `again`. */
+  builds: (again: boolean) => invoke<BuildsView>("builds", { again }),
+  /** Downloads and installs a build into its own folder; progress comes as `update` events of kind "build". Returns the message to show. */
+  installBuild: (id: BuildId, copyData: boolean) => invoke<string>("install_build", { id, copyData }),
+  /** Starts the launcher of another installed build and closes this one. */
+  switchBuild: (id: BuildId) => invoke<void>("switch_build", { id }),
 };
 
 export const onStatus = (f: (s: Status) => void) => listen<Status>("status", (e) => f(e.payload));
 export const onUpdate = (f: (p: UpdateProgress) => void) => listen<UpdateProgress>("update", (e) => f(e.payload));
 
-const RELEASES = "https://github.com/shelbykb2/larp-rx6800/";
-/** Only the fork's own pages are opened from release data. */
-export const isForkPage = (url: string) => url.startsWith(RELEASES) && !url.includes("..");
+const PROJECT_PAGE = /^https:\/\/github\.com\/(shelbykb2\/larp-rx6800|iceboerg00\/larp-amd|larpcity\/larp)(\/releases(\/[A-Za-z0-9._\/-]*)?)?$/;
+/** Only the three projects' own pages and their release pages are opened. */
+export const isProjectPage = (url: string) => PROJECT_PAGE.test(url) && !url.includes("..");
+
+export const BUILDS: Record<BuildId, { label: string; about: string }> = {
+  rx6800: {
+    label: "larp-rx6800",
+    about:
+      "A personal fork of larp-amd, tuned and tested on one Radeon RX 6800 at 1440p. It is larp-amd with its own larp.exe and replacement shaders laid over it; other cards may or may not gain from it.",
+  },
+  "larp-amd": {
+    label: "larp-amd",
+    about: "The AMD Radeon fork of larp by iceboerg00, which larp-rx6800 is based on. For Radeon cards in general.",
+  },
+  larpcity: {
+    label: "LarpCity",
+    about:
+      "The upstream larp project's stable Windows build, made for NVIDIA cards. Its upscaler, frame generation and keys are set in the game (F10), not in this launcher.",
+  },
+};

@@ -1,9 +1,15 @@
 import { Choice, Section } from "../components/Controls";
-import { enabled } from "../lib/choices";
+import { enabled, F10_NOTE, gameOwnsGraphics } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
-export function Graphics({ choices, settings: s, set, locked, note }: SettingsProps & { note: string }) {
+export function Graphics({ view, choices, settings: s, set, locked, note }: SettingsProps & { note: string }) {
   const on = enabled(choices);
+  if (gameOwnsGraphics(view))
+    return (
+      <div className="page">
+        <p className="page-intro">{F10_NOTE} The frame rate and the stream budget are on the Home tab.</p>
+      </div>
+    );
   return (
     <fieldset className="page lock" disabled={locked}>
       <p className="page-intro">The same settings as F10 in the game: a change in either shows in the other.</p>

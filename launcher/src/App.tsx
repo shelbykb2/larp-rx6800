@@ -8,15 +8,16 @@ import { ButtonEffects } from "./components/ButtonEffects";
 import { Dialog } from "./components/Dialog";
 import { TitleBar } from "./components/TitleBar";
 import type { UpdateResult, UpdateState } from "./components/Updates";
-import { api, isForkPage, onStatus, onUpdate, Status, UpdateKind, UpdateProgress, View } from "./lib/api";
+import { api, BuildId, isProjectPage, onStatus, onUpdate, Status, UpdateKind, UpdateProgress, View } from "./lib/api";
 import { Changed, Choices, fromView, recommended, recommendedNote, SelectKey, settingsFor, sync, toSave } from "./lib/choices";
 import { About } from "./screens/About";
+import { Builds } from "./screens/Builds";
 import { Controls } from "./screens/Controls";
 import { Graphics } from "./screens/Graphics";
 import { Home } from "./screens/Home";
 import { Problems } from "./screens/Problems";
 
-const TABS = ["Home", "Graphics", "Controls", "Problems", "About"] as const;
+const TABS = ["Home", "Graphics", "Controls", "Problems", "Builds", "About"] as const;
 type Tab = (typeof TABS)[number];
 
 type Notice = { text: string; error?: boolean; logs?: boolean };
@@ -48,6 +49,7 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [importPath, setImportPath] = useState<string | null>(null);
   const [installing, setInstalling] = useState<UpdateKind | null>(null);
+  const [buildInstalling, setBuildInstalling] = useState<BuildId | null>(null);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [updateResults, setUpdateResults] = useState<Partial<Record<UpdateKind, UpdateResult>>>({});
   const [checking, setChecking] = useState(false);
@@ -149,7 +151,7 @@ export default function App() {
   }, [notice]);
 
   const settings = useMemo(() => (view && choices ? settingsFor(view, choices) : null), [view, choices]);
-  const updating = installing !== null || (view?.updating ?? false);
+  const updating = installing !== null || buildInstalling !== null || (view?.updating ?? false);
   const locked = status.state === "running" || status.state === "building" || starting !== null || updating;
 
   const set = (key: SelectKey, value: string) => {
@@ -283,7 +285,7 @@ export default function App() {
     install: (kind: UpdateKind) => void runUpdate(kind, () => api.installUpdate(kind)),
     rollBack: () => void runUpdate("runtime", api.rollBack),
     whatsNew: (url: string) => {
-      if (isForkPage(url)) void openUrl(url);
+      if (isProjectPage(url)) void openUrl(url);
     },
     restart: () => void api.restartLauncher().catch(fail),
     check: () => void checkUpdates(),
@@ -338,7 +340,15 @@ export default function App() {
           ))}
           {locked && (
             <span className="tab-status">
-              {starting ? "Starting" : updating ? "Updating: settings locked" : status.state === "building" ? "Building shaders: settings locked" : "Game running: settings locked"}
+              {starting
+                ? "Starting"
+                : buildInstalling
+                  ? "Installing a build"
+                  : updating
+                    ? "Updating: settings locked"
+                    : status.state === "building"
+                      ? "Building shaders: settings locked"
+                      : "Game running: settings locked"}
             </span>
           )}
         </nav>
@@ -400,6 +410,15 @@ export default function App() {
                   <Controls {...props} bindingError={bindingError} />
                 ) : tab === "Problems" ? (
                   <Problems {...props} goHome={() => setTab("Home")} />
+                ) : tab === "Builds" ? (
+                  <Builds
+                    view={props.view}
+                    locked={locked}
+                    progress={progress}
+                    installing={buildInstalling}
+                    setInstalling={setBuildInstalling}
+                    refresh={refresh}
+                  />
                 ) : (
                   <About
                     view={props.view}

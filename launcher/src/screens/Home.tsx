@@ -2,8 +2,8 @@ import { Cpu, Download, FileArchive, FolderOpen, FolderSearch, Play, Square, Upl
 import { Choice, Section, Toggle } from "../components/Controls";
 import { GlowCard } from "../components/GlowCard";
 import { UpdateBanner, type UpdateState } from "../components/Updates";
-import type { Progress, Status } from "../lib/api";
-import { noMeshShaders, RECOMMEND_NOTE, summary } from "../lib/choices";
+import { BUILDS, type Progress, type Status } from "../lib/api";
+import { CITY_RECOMMEND_NOTE, F10_NOTE, gameOwnsGraphics, noMeshShaders, RECOMMEND_NOTE, summary } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
 export type HomeActions = {
@@ -71,6 +71,8 @@ export function Home({
   updates: UpdateState;
 }) {
   const updating = updates.installing !== null || view.updating;
+  const city = gameOwnsGraphics(view);
+  const label = view.buildId ? BUILDS[view.buildId].label : "larp";
   const running = status.state === "running";
   const building = status.state === "building";
   const card = view.card;
@@ -110,7 +112,7 @@ export function Home({
       <GlowCard className="hero">
         <div className="hero-body">
           <div>
-            <span className="section-label">{running ? "In game" : "larp-rx6800"}</span>
+            <span className="section-label">{running ? "In game" : label}</span>
             <h1 className="hero-title">{title}</h1>
             <p className="hero-line" role="status">
               {line}
@@ -138,7 +140,13 @@ export function Home({
           </button>
           <div className="build-text">
             <p>{BUILD_NOTE}</p>
-            {canBuild === false && <p className="build-result bad">Needs a newer larp.exe: this one cannot build shaders without starting the game.</p>}
+            {canBuild === false && (
+              <p className="build-result bad">
+                {view.buildId === "rx6800"
+                  ? "Needs a newer larp.exe: this one cannot build shaders without starting the game."
+                  : `Only larp-rx6800's larp.exe can build shaders without starting the game; with ${view.buildId ? label : "this build"} the first start does that work.`}
+              </p>
+            )}
             {canBuild === null && view.packageOk && <p className="build-result bad">Could not ask bin\larp.exe whether it can build shaders.</p>}
             {buildResult && !building && (
               <p className={`build-result ${buildResult.state === "error" ? "bad" : "ok"}`} role="status">
@@ -147,7 +155,7 @@ export function Home({
             )}
           </div>
         </div>
-        <p className="hero-summary">{summary(choices)}</p>
+        <p className="hero-summary">{summary(choices, view)}</p>
       </GlowCard>
 
       <Section title="This PC">
@@ -192,29 +200,47 @@ export function Home({
               <Wand2 size={14} aria-hidden="true" /> Use the recommended settings for this PC
             </button>
             <p className={recommendNote ? "recommend-note done" : "recommend-note"} role="status">
-              {recommendNote || RECOMMEND_NOTE}
+              {recommendNote || (city ? CITY_RECOMMEND_NOTE : RECOMMEND_NOTE)}
             </p>
           </div>
           <Choice setting={s.console} value={choices.console} onChange={(v) => set("console", v)} />
           <Toggle label="Play the intro video" hint="The game's opening video at each start." checked={choices.intro} onChange={(v) => change({ ...choices, intro: v })} />
-          <Choice setting={s.language} value={choices.language} onChange={(v) => set("language", v)} />
+          {city ? (
+            <>
+              <Choice setting={s.rate} value={choices.rate} onChange={(v) => set("rate", v)} />
+              <Choice setting={s.budget} value={choices.budget} onChange={(v) => set("budget", v)} />
+              <p className="row-note">{F10_NOTE}</p>
+            </>
+          ) : (
+            <Choice setting={s.language} value={choices.language} onChange={(v) => set("language", v)} />
+          )}
         </Section>
       </fieldset>
 
       <Section title="Start">
         <p className="body-text">
-          Press Start. The first start after an update builds the shaders once, which takes a while; later starts take seconds. Build shaders does that work
-          without starting the game. In the game: F10 opens the graphics settings (the same as the Graphics tab), F9 shows the frame rate and memory use.
+          Press Start. The first start after an update builds the shaders once, which takes a while; later starts take seconds.
+          {view.buildId === "rx6800" && " Build shaders does that work without starting the game."}
+          {city
+            ? " In the game: F10 opens the graphics and controls settings, F9 shows the frame rate and memory use."
+            : " In the game: F10 opens the graphics settings (the same as the Graphics tab), F9 shows the frame rate and memory use."}
         </p>
         <p className="body-text">
-          Something goes wrong? Open the Problems tab: each fix there says which symptom it is for. For a bug report press "Zip logs for a report" and attach
+          {city
+            ? "Something goes wrong? See LarpCity's README.txt in the package folder."
+            : "Something goes wrong? Open the Problems tab: each fix there says which symptom it is for."}{" "}
+          For a bug report press "Zip logs for a report" and attach
           the zip.
         </p>
       </Section>
 
       <Section
         title="Your settings in one file"
-        description="Export saves every setting in a zip: the launcher's, options.ini, your keys and the game's settings (F10). Import puts such a zip back, on this PC or another (no saves, no game folder). A copy of the settings before an import is kept in the package folder."
+        description={
+          city
+            ? "Export saves the launcher's settings, options.ini and controls.ini in a zip; the game keeps its F10 settings in its data folder. Import puts such a zip back, on this PC or another (no saves, no game folder). A copy of the settings before an import is kept in the package folder."
+            : "Export saves every setting in a zip: the launcher's, options.ini, your keys and the game's settings (F10). Import puts such a zip back, on this PC or another (no saves, no game folder). A copy of the settings before an import is kept in the package folder."
+        }
       >
         <div className="button-row">
           <button type="button" className="secondary-button" onClick={actions.exportSettings}>

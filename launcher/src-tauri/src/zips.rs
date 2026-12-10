@@ -1,6 +1,7 @@
 //! The logs zip for a bug report, and the settings zip (export and import).
 
-use crate::ini::{self, BINDINGS, LAUNCHER, OPTIONS, SETTINGS};
+use crate::builds::BuildId;
+use crate::ini::{self, BINDINGS, CONTROLS, LAUNCHER, OPTIONS, SETTINGS};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
@@ -8,6 +9,12 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// The files of a settings zip, by their entry name (a path under the package folder).
 pub const SETTINGS_FILES: [&str; 4] = [OPTIONS, BINDINGS, LAUNCHER, SETTINGS];
+/// LarpCity keeps its graphics in the game (F10) and its keys in controls.ini.
+pub const LARPCITY_SETTINGS_FILES: [&str; 3] = [OPTIONS, CONTROLS, LAUNCHER];
+
+pub fn settings_files(build: Option<BuildId>) -> &'static [&'static str] {
+    if build == Some(BuildId::LarpCity) { &LARPCITY_SETTINGS_FILES } else { &SETTINGS_FILES }
+}
 
 const MAX_SETTINGS_FILE: u64 = 4 * 1024 * 1024;
 
@@ -75,11 +82,11 @@ fn find_in_data(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The files a logs zip holds: `logs\*.log`, options.ini, and every settings.ini and crashes.log
+/// The files a logs zip holds: `logs\*.log` (and a `.log.err` a closed launcher left), options.ini, and every settings.ini and crashes.log
 /// under `data\`.
 pub fn log_files(root: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(root.join("logs"))
-        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("log"))).collect())
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| { let n = n.to_ascii_lowercase(); n.ends_with(".log") || n.ends_with(".log.err") })).collect())
         .unwrap_or_default();
     files.sort();
     let options = ini::path(root, OPTIONS);
@@ -106,10 +113,10 @@ pub fn zip_logs(root: &Path, user: &str, stamp: &str) -> Result<PathBuf, String>
     Ok(to)
 }
 
-/// Saves the settings files that exist into a zip at `to`.
-pub fn export_settings(root: &Path, to: &Path) -> Result<(), String> {
+/// Saves the build's settings files that exist into a zip at `to`.
+pub fn export_settings(root: &Path, to: &Path, build: Option<BuildId>) -> Result<(), String> {
     let mut entries = Vec::new();
-    for name in SETTINGS_FILES {
+    for &name in settings_files(build) {
         let file = ini::path(root, name);
         if file.is_file() {
             entries.push((name.to_string(), std::fs::read(&file).map_err(|e| format!("{name}: {e}"))?));
@@ -119,9 +126,11 @@ pub fn export_settings(root: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// Puts the settings files of the zip at `from` back, after saving the current ones to
-/// `<root>\settings-before-import-<stamp>.zip`. Entry names are only compared with
-/// [`SETTINGS_FILES`]; the files written are named by that list, never by the zip.
-pub fn import_settings(root: &Path, from: &Path, stamp: &str) -> Result<(), String> {
+/// `<root>\settings-before-import-<stamp>.zip`. Entry names are only compared with the build's
+/// [`settings_files`]; the files written are named by that list, never by the zip. In a LarpCity
+/// folder an options.ini whose frame_rate or stream_budget LarpCity refuses is not taken.
+pub fn import_settings(root: &Path, from: &Path, stamp: &str, build: Option<BuildId>) -> Result<(), String> {
+    let files = settings_files(build);
     let file = std::fs::File::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
     let mut zip = ZipArchive::new(file).map_err(|e| format!("not a zip: {e}"))?;
     let mut found: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -131,7 +140,7 @@ pub fn import_settings(root: &Path, from: &Path, stamp: &str) -> Result<(), Stri
             continue;
         }
         let name = entry.name().replace('\\', "/");
-        let Some(&known) = SETTINGS_FILES.iter().find(|k| k.eq_ignore_ascii_case(&name)) else { continue };
+        let Some(&known) = files.iter().find(|k| k.eq_ignore_ascii_case(&name)) else { continue };
         if found.iter().any(|(k, _)| *k == known) {
             continue;
         }
@@ -148,7 +157,15 @@ pub fn import_settings(root: &Path, from: &Path, stamp: &str) -> Result<(), Stri
     if found.is_empty() {
         return Err("There are no larp settings in this zip.".into());
     }
-    export_settings(root, &root.join(format!("settings-before-import-{stamp}.zip")))?;
+    if build == Some(BuildId::LarpCity) {
+        if let Some((_, bytes)) = found.iter().find(|(k, _)| *k == OPTIONS) {
+            let lines: Vec<String> = String::from_utf8_lossy(bytes).lines().map(str::to_string).collect();
+            let mut used = ini::parse_options(&lines);
+            used.retain(|k, _| k == "frame_rate" || k == "stream_budget");
+            ini::check_larpcity_options(&used).map_err(|e| format!("This zip's settings are not for LarpCity ({e}). Nothing was imported."))?;
+        }
+    }
+    export_settings(root, &root.join(format!("settings-before-import-{stamp}.zip")), build)?;
     for (name, bytes) in found {
         let to = ini::path(root, name);
         if let Some(dir) = to.parent() {
@@ -187,7 +204,7 @@ mod tests {
         std::fs::create_dir_all(&package).unwrap();
         let zip = root.join("evil.zip");
         zip_of(&zip, &[("../options.ini", "x = 1"), ("bin/launch.ps1", "evil"), ("options.ini.bak", "x"), ("/options.ini", "x"), ("data/7952987A/../../options.ini", "x")]);
-        assert_eq!(import_settings(&package, &zip, "stamp").unwrap_err(), "There are no larp settings in this zip.");
+        assert_eq!(import_settings(&package, &zip, "stamp", None).unwrap_err(), "There are no larp settings in this zip.");
         assert!(files_in(&package).is_empty());
         assert_eq!(files_in(&root), ["evil.zip", "package"]);
     }
@@ -198,7 +215,7 @@ mod tests {
         std::fs::write(root.join(OPTIONS), "frame_rate = 30\r\n").unwrap();
         let zip = root.join("settings.zip");
         zip_of(&zip, &[("options.ini", "frame_rate = 60\r\n"), ("data\\7952987A\\settings.ini", "[picture]\r\n"), ("bin/larp.exe", "evil"), ("../launcher.ini", "s")]);
-        import_settings(&root, &zip, "20261209-120000").unwrap();
+        import_settings(&root, &zip, "20261209-120000", None).unwrap();
         assert_eq!(std::fs::read_to_string(root.join(OPTIONS)).unwrap(), "frame_rate = 60\r\n");
         assert_eq!(std::fs::read_to_string(ini::path(&root, SETTINGS)).unwrap(), "[picture]\r\n");
         assert!(!root.join("bin").exists() && !root.join(LAUNCHER).exists());
@@ -213,8 +230,32 @@ mod tests {
         std::fs::write(root.join(BINDINGS), "MoveUp = W\r\n").unwrap();
         crate::ini::write_settings(&root, &[("resolution".to_string(), "default".to_string())].into()).unwrap();
         let to = root.join("out.zip");
-        export_settings(&root, &to).unwrap();
+        export_settings(&root, &to, None).unwrap();
         assert_eq!(names(&to), ["bindings.ini", "data/7952987A/settings.ini"]);
+    }
+
+    #[test]
+    fn larpcity_settings_are_its_own_files_and_refuse_a_default_frame_rate() {
+        let root = temp_root("import-city");
+        std::fs::write(root.join(OPTIONS), "frame_rate = 30\r\n").unwrap();
+        std::fs::write(root.join(BINDINGS), "MoveUp = W\r\n").unwrap();
+        std::fs::write(root.join(CONTROLS), "move_up = W\r\n").unwrap();
+        let out = root.join("out.zip");
+        export_settings(&root, &out, Some(BuildId::LarpCity)).unwrap();
+        assert_eq!(names(&out), ["options.ini", "controls.ini"]);
+
+        let amd = root.join("amd.zip");
+        zip_of(&amd, &[("options.ini", "frame_rate = default\r\nxess_fg = 2\r\n"), ("bindings.ini", "MoveUp = Z\r\n")]);
+        let err = import_settings(&root, &amd, "s1", Some(BuildId::LarpCity)).unwrap_err();
+        assert!(err.contains("not for LarpCity"), "{err}");
+        assert_eq!(std::fs::read_to_string(root.join(OPTIONS)).unwrap(), "frame_rate = 30\r\n");
+
+        let city = root.join("city.zip");
+        zip_of(&city, &[("options.ini", "frame_rate = 40\r\nstream_budget = default\r\n"), ("controls.ini", "move_up = Z\r\n"), ("data/7952987A/settings.ini", "x")]);
+        import_settings(&root, &city, "s2", Some(BuildId::LarpCity)).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(CONTROLS)).unwrap(), "move_up = Z\r\n");
+        assert!(!ini::path(&root, SETTINGS).exists());
+        assert_eq!(std::fs::read_to_string(root.join(BINDINGS)).unwrap(), "MoveUp = W\r\n");
     }
 
     #[test]

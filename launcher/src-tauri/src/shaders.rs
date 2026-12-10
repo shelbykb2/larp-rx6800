@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub const PRELOAD_ENV: &str = "RX6800_PRELOAD";
 pub const PLAY_LOG: &str = "play.log";
+pub const PLAY_LOG_ERR: &str = "play.log.err";
 pub const BUILD_LOG: &str = "shader-build.log";
 /// Not a `.log`, so a logs zip made during a build does not pick it up twice.
 pub const ASIDE: &str = "play.log.before-shader-build";
@@ -297,11 +298,24 @@ pub fn supports_preload(exe: &Path) -> Option<bool> {
     Some(String::from_utf8_lossy(&text).contains("--preload"))
 }
 
-/// The folders "Clear shader cache" empties. The pipeline lists next to `blobs` stay: they are
+/// The folders "Clear shader cache" empties: `cache\shaders` and every folder in
+/// `cache\pipelines` whose name starts with `blobs` (larp-amd's `blobs`, LarpCity's
+/// `blobs-windows-v1-<adapter>-<driver>-plain`). The pipeline lists beside them stay: they are
 /// what a build or a first start works from.
-pub fn cache_dirs(root: &Path) -> [PathBuf; 2] {
+pub fn cache_dirs(root: &Path) -> Vec<PathBuf> {
     let cache = root.join("cache");
-    [cache.join("shaders"), cache.join("pipelines").join("blobs")]
+    let pipelines = cache.join("pipelines");
+    let mut dirs = vec![cache.join("shaders")];
+    if let Ok(entries) = std::fs::read_dir(&pipelines) {
+        let mut blobs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("blobs"))
+            .map(|e| e.path())
+            .collect();
+        blobs.sort();
+        dirs.extend(blobs);
+    }
+    dirs
 }
 
 #[derive(Default, Serialize, Debug, PartialEq)]
@@ -552,5 +566,28 @@ mod tests {
             assert_eq!(std::fs::read(cache.join(name)).unwrap().len(), 7, "{name}");
         }
         assert_eq!(clear_cache(&temp_root("clear-empty")), Cleared::default());
+    }
+
+    #[test]
+    fn clearing_takes_larpcitys_blobs_folders_too() {
+        let root = temp_root("clear-city");
+        let cache = root.join("cache");
+        let kept = ["pipelines/drawn-pipelines.txt", "pipelines/other/a.bin", "pipelines/notblobs/b.bin", "dstorage/a.bin", "images/b.bin"];
+        for name in kept {
+            put(cache.join(name), 3);
+        }
+        put(cache.join("pipelines/blobs-windows-v1-10de-2684-581.57-plain/ab/cd"), 100);
+        put(cache.join("pipelines/blobs-windows-v1-1002-73bf-32.0.21-plain/ef"), 10);
+        put(cache.join("pipelines/blobs/x"), 1);
+        put(cache.join("pipelines/blobs-file-not-folder"), 5);
+        put(cache.join("shaders/s"), 20);
+        assert_eq!(cache_dirs(&root).len(), 4);
+        assert_eq!(cache_size(&root), CacheSize { bytes: 131, files: 4 });
+        assert_eq!(clear_cache(&root), Cleared { freed_bytes: 131, files: 4, failed: 0 });
+        for name in kept {
+            assert!(cache.join(name).is_file(), "{name}");
+        }
+        assert!(cache.join("pipelines/blobs-file-not-folder").is_file());
+        assert!(cache.join("pipelines/blobs-windows-v1-10de-2684-581.57-plain").is_dir());
     }
 }
