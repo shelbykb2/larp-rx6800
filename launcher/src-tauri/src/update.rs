@@ -540,6 +540,19 @@ pub enum Step {
     BuildTxt,
 }
 
+/// A release carries only the replacement shaders it changes and is laid over the package's own set,
+/// so the files it does not name stay.
+fn keep_other_shaders(current: &Path, staged: &Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(current).map_err(io(current))? {
+        let entry = entry.map_err(io(current))?;
+        let to = staged.join(entry.file_name());
+        if entry.path().is_file() && !to.exists() {
+            std::fs::copy(entry.path(), &to).map_err(io(&to))?;
+        }
+    }
+    Ok(())
+}
+
 fn swap_steps(root: &Path, staging: &Path, tag: &str, contents: &Contents, made: u64, hook: &mut dyn FnMut(Step) -> Result<(), String>, undo: &mut Vec<Undo>) -> Result<(), String> {
     let bin = root.join("bin");
     let staged = staging.join("bin");
@@ -572,6 +585,7 @@ fn swap_steps(root: &Path, staging: &Path, tag: &str, contents: &Contents, made:
             std::fs::remove_dir_all(&aside).map_err(io(&aside))?;
         }
         if had_shaders {
+            keep_other_shaders(&shaders, &staged.join("shader-replace"))?;
             std::fs::rename(&shaders, &aside).map_err(io(&shaders))?;
             undo.push(Undo::Rename { from: aside, to: shaders.clone() });
         }
@@ -1108,7 +1122,7 @@ mod tests {
         assert_eq!(std::fs::read(bin.join("larp.exe")).unwrap(), EXE);
         assert_eq!(std::fs::read(bin.join("larp.pdb")).unwrap(), b"new pdb");
         assert!(bin.join("shader-replace").join("2222222222222222.cs.dxil").is_file());
-        assert!(!bin.join("shader-replace").join("1111111111111111.ps.dxil").exists());
+        assert_eq!(std::fs::read(bin.join("shader-replace").join("1111111111111111.ps.dxil")).unwrap(), b"old");
         assert_eq!(std::fs::read(bin.join("larp.exe.before-rx6800-4.6.1-r1.bak")).unwrap(), b"MZ old");
         assert_eq!(std::fs::read(bin.join("larp.pdb.before-rx6800-4.6.1-r1.bak")).unwrap(), b"old pdb");
         assert!(bin.join("shader-replace.before-rx6800-4.6.1-r1").join("1111111111111111.ps.dxil").is_file());
