@@ -1,6 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ExternalLink } from "lucide-react";
 import { Section } from "../components/Controls";
+import { UpdatesSection, type UpdateState } from "../components/Updates";
 import { Wordmark } from "../components/Wordmark";
 import type { View } from "../lib/api";
 import { LARP, LARP_AMD, LEILA, THIS_FORK } from "../lib/links";
@@ -13,7 +14,21 @@ function Link({ href, children }: { href: string; children: React.ReactNode }) {
   );
 }
 
-export function About({ view }: { view: View }) {
+export function About({
+  view,
+  updates,
+  checking,
+  checkError,
+  updateCheck,
+  setUpdateCheck,
+}: {
+  view: View;
+  updates: UpdateState;
+  checking: boolean;
+  checkError: string;
+  updateCheck: boolean;
+  setUpdateCheck: (on: boolean) => void;
+}) {
   return (
     <div className="page">
       <div className="about-head">
@@ -32,6 +47,7 @@ export function About({ view }: { view: View }) {
           options, the game's settings and your keys, and starts the game as a Series X or Series S.
         </p>
       </Section>
+      <UpdatesSection state={updates} checking={checking} checkError={checkError} updateCheck={updateCheck} setUpdateCheck={setUpdateCheck} />
       <Section title="Credits">
         <ul className="credit-list">
           <li>

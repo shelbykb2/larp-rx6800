@@ -38,6 +38,8 @@ export type SelectKey =
 
 export type Choices = Record<SelectKey, string> & {
   intro: boolean;
+  /** launcher.ini's update_check: look for a new release at start. */
+  updateCheck: boolean;
   bindingsOnly: boolean;
   /** The key boxes as typed, by binding name (MoveUp, RT, ...). */
   keys: Record<string, string>;
@@ -298,6 +300,7 @@ export function fromView(view: View): Choices {
   return {
     console: view.console,
     intro: view.intro,
+    updateCheck: view.updateCheck,
     language: canon("language", game.language !== undefined && game.language !== "" ? game.language : "default"),
     resolution: canon("resolution", set("resolution", "default")),
     display: canon("display", set("borderless", "off")),
@@ -401,7 +404,7 @@ export function toSave(choices: Choices, view: View): Save {
     language: choices.language,
   };
 
-  return { console: choices.console === "s" ? "s" : "x", intro: choices.intro, options, settings, bindings };
+  return { console: choices.console === "s" ? "s" : "x", intro: choices.intro, updateCheck: choices.updateCheck, options, settings, bindings };
 }
 
 export type Changed = "upscaler" | "framegen" | "mouse" | "start";

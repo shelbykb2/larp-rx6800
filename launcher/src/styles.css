@@ -554,6 +554,30 @@ button:disabled {
   color: #ffd4d8;
 }
 
+.update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.update-offer {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.update-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.update-text .build-progress {
+  margin-top: 6px;
+}
 /* Home */
 .glow-card {
   position: relative;

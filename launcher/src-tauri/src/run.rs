@@ -51,9 +51,11 @@ enum Active {
     Game(u32),
     Build(u32),
     Clearing,
+    Updating,
 }
 
-/// What the package is busy with: the game, a shader build or clearing the cache, one at a time.
+/// What the package is busy with: the game, a shader build, clearing the cache or an update, one
+/// at a time.
 #[derive(Default)]
 pub struct Runner {
     active: Mutex<Option<Active>>,
@@ -70,18 +72,31 @@ impl Runner {
         matches!(*self.active.lock().unwrap(), Some(Active::Build(_)))
     }
 
-    /// Holds the runner busy until the returned guard is dropped.
-    pub fn claim_clearing(self: &Arc<Self>) -> Result<ClearingGuard, String> {
+    pub fn updating(&self) -> bool {
+        matches!(*self.active.lock().unwrap(), Some(Active::Updating))
+    }
+
+    fn claim(self: &Arc<Self>, what: Active) -> Result<BusyGuard, String> {
         let mut active = self.active.lock().unwrap();
         idle(&active)?;
-        *active = Some(Active::Clearing);
-        Ok(ClearingGuard(self.clone()))
+        *active = Some(what);
+        Ok(BusyGuard(self.clone()))
+    }
+
+    /// Holds the runner busy until the returned guard is dropped.
+    pub fn claim_clearing(self: &Arc<Self>) -> Result<BusyGuard, String> {
+        self.claim(Active::Clearing)
+    }
+
+    /// Holds the runner busy until the returned guard is dropped.
+    pub fn claim_updating(self: &Arc<Self>) -> Result<BusyGuard, String> {
+        self.claim(Active::Updating)
     }
 }
 
-pub struct ClearingGuard(Arc<Runner>);
+pub struct BusyGuard(Arc<Runner>);
 
-impl Drop for ClearingGuard {
+impl Drop for BusyGuard {
     fn drop(&mut self) {
         *self.0.active.lock().unwrap() = None;
     }
@@ -93,6 +108,7 @@ fn idle(active: &Option<Active>) -> Result<(), String> {
         Some(Active::Game(_)) => Err("The game is already running.".into()),
         Some(Active::Build(_)) => Err("Shaders are being built: stop that first.".into()),
         Some(Active::Clearing) => Err("The shader cache is being cleared.".into()),
+        Some(Active::Updating) => Err("An update is being installed.".into()),
     }
 }
 
@@ -482,6 +498,17 @@ mod tests {
         assert!(start(|_| {}, &temp_root("clearing"), runner.clone(), "x", false).is_err());
         drop(guard);
         assert!(runner.claim_clearing().is_ok());
+    }
+
+    #[test]
+    fn updating_holds_the_runner() {
+        let runner = Arc::new(Runner::default());
+        let guard = runner.claim_updating().unwrap();
+        assert!(runner.updating() && !runner.running() && !runner.building());
+        assert!(runner.claim_clearing().is_err() && runner.claim_updating().is_err());
+        assert!(start(|_| {}, &temp_root("updating"), runner.clone(), "x", false).is_err());
+        drop(guard);
+        assert!(runner.claim_updating().is_ok());
     }
 
     #[test]

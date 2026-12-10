@@ -1,6 +1,7 @@
 import { Cpu, Download, FileArchive, FolderOpen, FolderSearch, Play, Square, Upload, Wand2 } from "lucide-react";
 import { Choice, Section, Toggle } from "../components/Controls";
 import { GlowCard } from "../components/GlowCard";
+import { UpdateBanner, type UpdateState } from "../components/Updates";
 import type { Progress, Status } from "../lib/api";
 import { noMeshShaders, RECOMMEND_NOTE, summary } from "../lib/choices";
 import type { SettingsProps } from "./props";
@@ -57,6 +58,7 @@ export function Home({
   recommendNote,
   browseError,
   actions,
+  updates,
 }: SettingsProps & {
   status: Status;
   starting: "game" | "build" | null;
@@ -66,7 +68,9 @@ export function Home({
   recommendNote: string;
   browseError: string;
   actions: HomeActions;
+  updates: UpdateState;
 }) {
+  const updating = updates.installing !== null || view.updating;
   const running = status.state === "running";
   const building = status.state === "building";
   const card = view.card;
@@ -101,6 +105,8 @@ export function Home({
         </div>
       )}
 
+      <UpdateBanner {...updates} />
+
       <GlowCard className="hero">
         <div className="hero-body">
           <div>
@@ -115,7 +121,7 @@ export function Home({
               <Square size={16} fill="currentColor" aria-hidden="true" /> Stop
             </button>
           ) : (
-            <button type="button" className="start-button" disabled={!view.packageOk || !view.gameFound || starting !== null} onClick={actions.start}>
+            <button type="button" className="start-button" disabled={!view.packageOk || !view.gameFound || starting !== null || updating} onClick={actions.start}>
               <Play size={18} fill="currentColor" aria-hidden="true" /> {starting === "game" ? "Starting" : "Start"}
             </button>
           )}
@@ -125,7 +131,7 @@ export function Home({
           <button
             type="button"
             className="secondary-button"
-            disabled={!view.packageOk || !view.gameFound || canBuild !== true || running || building || starting !== null}
+            disabled={!view.packageOk || !view.gameFound || canBuild !== true || running || building || starting !== null || updating}
             onClick={actions.build}
           >
             <Cpu size={14} aria-hidden="true" /> {building || starting === "build" ? "Building shaders" : "Build shaders"}

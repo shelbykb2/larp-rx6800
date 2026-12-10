@@ -2,6 +2,7 @@ mod ini;
 mod run;
 mod shaders;
 mod system;
+mod update;
 mod zips;
 
 use ini::{Map, GAME_EXE};
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 use tauri::{AppHandle, Emitter, Manager, State};
+use zips::scrub;
 
 /// The package folder and the game started from it.
 struct Launcher {
@@ -20,6 +22,13 @@ struct Launcher {
     specs: OnceLock<system::Specs>,
     /// larp.exe's path and modified time, and whether that exe knows `--preload`.
     preload: Mutex<Option<(PathBuf, SystemTime, bool)>>,
+    /// The last look at the releases.
+    releases: Mutex<Option<update::Check>>,
+    /// The running exe, when it is the package's bin\larp-launcher.exe: found at start, since a
+    /// self-update renames it.
+    self_exe: Option<PathBuf>,
+    /// The launcher version installed by a self-update, waiting for a restart.
+    launcher_updated: Mutex<Option<String>>,
 }
 
 impl Launcher {
@@ -52,6 +61,17 @@ struct View {
     os: String,
     running: bool,
     building: bool,
+    updating: bool,
+    update_check: bool,
+    /// The runtime tag in bin\rx6800-release.txt.
+    installed_release: Option<String>,
+    rollback: Option<update::Rollback>,
+    /// The releases have been looked at in this run.
+    checked: bool,
+    latest_runtime: Option<update::Release>,
+    latest_launcher: Option<update::Release>,
+    launcher_updated: Option<String>,
+    self_update: bool,
 }
 
 /// What to write (`Save` in api.ts); every map holds only the keys to set.
@@ -60,6 +80,7 @@ struct View {
 struct Save {
     console: String,
     intro: bool,
+    update_check: bool,
     options: Map,
     settings: Map,
     bindings: Map,
@@ -90,6 +111,7 @@ fn view(l: &Launcher) -> View {
     let launcher = ini::read_launcher(root);
     let (console, intro) = launcher.clone().unwrap_or_else(|| ("x".into(), false));
     let specs = l.specs();
+    let releases = l.releases.lock().unwrap().clone();
     View {
         root: root.to_string_lossy().into_owned(),
         package_ok: package_ok(root),
@@ -111,6 +133,15 @@ fn view(l: &Launcher) -> View {
         os: specs.os.clone(),
         running: l.runner.running(),
         building: l.runner.building(),
+        updating: l.runner.updating(),
+        update_check: ini::read_update_check(root),
+        installed_release: update::installed(root),
+        rollback: update::rollback_info(root),
+        checked: releases.is_some(),
+        latest_runtime: releases.as_ref().and_then(|c| c.runtime.clone()),
+        latest_launcher: releases.and_then(|c| c.launcher),
+        launcher_updated: l.launcher_updated.lock().unwrap().clone(),
+        self_update: l.self_exe.is_some(),
     }
 }
 
@@ -139,7 +170,7 @@ fn write_save(root: &Path, save: &Save) -> Result<(), String> {
     ini::write_options(root, &save.options)?;
     ini::write_settings(root, &save.settings)?;
     ini::write_bindings(root, &save.bindings)?;
-    ini::write_launcher(root, &save.console, save.intro)
+    ini::write_launcher(root, &save.console, save.intro, save.update_check)
 }
 
 #[tauri::command]
@@ -219,6 +250,106 @@ async fn clear_cache(l: State<'_, Launcher>) -> Result<shaders::Cleared, String>
     .map_err(|e| e.to_string())
 }
 
+/// Looks at the fork's releases once and keeps what it found for `View`.
+fn look_for_releases(l: &Launcher) -> Result<update::Check, String> {
+    let json = update::fetch_releases()?;
+    let check = update::check(&json, env!("CARGO_PKG_VERSION"))?;
+    *l.releases.lock().unwrap() = Some(check.clone());
+    Ok(check)
+}
+
+#[tauri::command]
+async fn check_updates(app: AppHandle) -> Result<View, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let l = app.state::<Launcher>();
+        look_for_releases(&l).map_err(|e| scrub(&e))?;
+        Ok(view(&l))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The `update` event: how far an install is.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgress {
+    kind: &'static str,
+    phase: &'static str,
+    done: u64,
+    total: u64,
+}
+
+const PROGRESS_STEP: u64 = 512 * 1024;
+
+fn install_release(app: &AppHandle, l: &Launcher, kind: update::Kind) -> Result<String, String> {
+    if kind == update::Kind::Launcher {
+        if l.launcher_updated.lock().unwrap().is_some() {
+            return Err("The new launcher is in place: restart to use it.".into());
+        }
+        if l.self_exe.is_none() {
+            return Err(update::SELF_UPDATE_UNAVAILABLE.into());
+        }
+    }
+    let _busy = l.runner.claim_updating()?;
+    let pick = |c: &update::Check| if kind == update::Kind::Runtime { c.runtime.clone() } else { c.launcher.clone() };
+    let known = l.releases.lock().unwrap().as_ref().map(pick);
+    let release = match known {
+        Some(r) => r,
+        None => pick(&look_for_releases(l)?),
+    }
+    .ok_or("There is no release to install.")?;
+    let kind_name = if kind == update::Kind::Runtime { "runtime" } else { "launcher" };
+    let mut shown = 0u64;
+    let message = update::install(&l.root, &release, kind, l.self_exe.as_deref(), &mut |phase, done, total| {
+        if phase == "downloading" && done != total && done < shown + PROGRESS_STEP {
+            return;
+        }
+        shown = done;
+        let _ = app.emit("update", UpdateProgress { kind: kind_name, phase, done, total });
+    })?;
+    if kind == update::Kind::Launcher {
+        *l.launcher_updated.lock().unwrap() = Some(release.version);
+    }
+    Ok(message)
+}
+
+#[tauri::command]
+async fn install_update(kind: update::Kind, app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || install_release(&app, &app.state::<Launcher>(), kind).map_err(|e| scrub(&e)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn roll_back(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let l = app.state::<Launcher>();
+        let _busy = l.runner.claim_updating()?;
+        let back = update::roll_back(&l.root, update::now()).map_err(|e| scrub(&e))?;
+        Ok(match back.to {
+            Some(to) => format!("Rolled back from {} to {to}.", back.from),
+            None => format!("Rolled back from {} to the version before it.", back.from),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Starts the launcher a self-update put in place, then ends this one.
+#[tauri::command]
+fn restart_launcher(app: AppHandle, l: State<Launcher>) -> Result<(), String> {
+    if l.launcher_updated.lock().unwrap().is_none() {
+        return Err("There is no new launcher to restart into.".into());
+    }
+    if l.runner.running() || l.runner.building() || l.runner.updating() {
+        return Err("Not while the game, a shader build or an update is running.".into());
+    }
+    let exe = l.self_exe.clone().ok_or(update::SELF_UPDATE_UNAVAILABLE)?;
+    std::process::Command::new(&exe).current_dir(&l.root).spawn().map_err(|e| scrub(&format!("Could not start the new launcher: {e}")))?;
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 fn stop(l: State<Launcher>) {
     run::stop(&l.runner);
@@ -272,7 +403,20 @@ pub fn run() {
         .manage({
             let root = find_root();
             let _ = shaders::recover(&root.join("logs"));
-            Launcher { root, runner: Arc::default(), specs: OnceLock::new(), preload: Mutex::new(None) }
+            let self_exe = update::self_exe(&root);
+            if self_exe.is_some() {
+                let root = root.clone();
+                std::thread::spawn(move || update::remove_old_exe(&root));
+            }
+            Launcher {
+                root,
+                runner: Arc::default(),
+                specs: OnceLock::new(),
+                preload: Mutex::new(None),
+                releases: Mutex::new(None),
+                self_exe,
+                launcher_updated: Mutex::new(None),
+            }
         })
         .invoke_handler(tauri::generate_handler![
             state,
@@ -284,6 +428,10 @@ pub fn run() {
             build_shaders,
             cache_size,
             clear_cache,
+            check_updates,
+            install_update,
+            roll_back,
+            restart_launcher,
             open_folder,
             zip_logs,
             export_settings,
@@ -305,7 +453,7 @@ mod tests {
 
     fn save_of(options: &[(&str, &str)], bindings: &[(&str, &str)]) -> Save {
         let map = |p: &[(&str, &str)]| p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Save { console: "s".into(), intro: false, options: map(options), settings: Map::new(), bindings: map(bindings) }
+        Save { console: "s".into(), intro: false, update_check: true, options: map(options), settings: Map::new(), bindings: map(bindings) }
     }
 
     #[test]

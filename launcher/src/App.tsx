@@ -1,4 +1,5 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { FolderOpen, X } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -6,7 +7,8 @@ import { Backdrop } from "./components/Backdrop";
 import { ButtonEffects } from "./components/ButtonEffects";
 import { Dialog } from "./components/Dialog";
 import { TitleBar } from "./components/TitleBar";
-import { api, onStatus, Status, View } from "./lib/api";
+import type { UpdateResult, UpdateState } from "./components/Updates";
+import { api, isForkPage, onStatus, onUpdate, Status, UpdateKind, UpdateProgress, View } from "./lib/api";
 import { Changed, Choices, fromView, recommended, recommendedNote, SelectKey, settingsFor, sync, toSave } from "./lib/choices";
 import { About } from "./screens/About";
 import { Controls } from "./screens/Controls";
@@ -45,6 +47,11 @@ export default function App() {
   const [saveError, setSaveError] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [importPath, setImportPath] = useState<string | null>(null);
+  const [installing, setInstalling] = useState<UpdateKind | null>(null);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const [updateResults, setUpdateResults] = useState<Partial<Record<UpdateKind, UpdateResult>>>({});
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState("");
 
   const viewRef = useRef<View | null>(null);
   viewRef.current = view;
@@ -106,6 +113,11 @@ export default function App() {
       .state()
       .then((v) => {
         adopt(v);
+        if (v.updateCheck)
+          api
+            .checkUpdates()
+            .then(setView)
+            .catch(() => undefined);
         if (v.running) setStatus({ state: "running", message: "" });
         else if (v.building) setStatus({ state: "building", message: "", build: true });
       })
@@ -120,10 +132,12 @@ export default function App() {
       api.state().then(adopt).catch(() => undefined);
       askCanBuild();
     });
+    const offUpdate = onUpdate(setProgress);
     const block = (e: MouseEvent) => e.preventDefault();
     document.addEventListener("contextmenu", block, true);
     return () => {
       void off.then((f) => f());
+      void offUpdate.then((f) => f());
       document.removeEventListener("contextmenu", block, true);
     };
   }, [adopt, askCanBuild]);
@@ -135,7 +149,8 @@ export default function App() {
   }, [notice]);
 
   const settings = useMemo(() => (view && choices ? settingsFor(view, choices) : null), [view, choices]);
-  const locked = status.state === "running" || status.state === "building" || starting !== null;
+  const updating = installing !== null || (view?.updating ?? false);
+  const locked = status.state === "running" || status.state === "building" || starting !== null || updating;
 
   const set = (key: SelectKey, value: string) => {
     if (!choices || !view) return;
@@ -231,6 +246,49 @@ export default function App() {
 
   const openLogs = () => void api.openFolder("logs").catch(fail);
 
+  const refresh = () => {
+    api.state().then(setView).catch(() => undefined);
+    askCanBuild();
+  };
+
+  const checkUpdates = async () => {
+    setChecking(true);
+    setCheckError("");
+    try {
+      setView(await api.checkUpdates());
+    } catch (e) {
+      setCheckError(String(e));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const runUpdate = async (kind: UpdateKind, work: () => Promise<string>) => {
+    setInstalling(kind);
+    setProgress(null);
+    const done = (r: UpdateResult) => setUpdateResults((all) => ({ ...all, [kind]: r }));
+    setUpdateResults((all) => ({ ...all, [kind]: undefined }));
+    try {
+      done({ kind, text: await work() });
+    } catch (e) {
+      done({ kind, text: String(e), error: true });
+    } finally {
+      setInstalling(null);
+      setProgress(null);
+      refresh();
+    }
+  };
+
+  const updateActions = {
+    install: (kind: UpdateKind) => void runUpdate(kind, () => api.installUpdate(kind)),
+    rollBack: () => void runUpdate("runtime", api.rollBack),
+    whatsNew: (url: string) => {
+      if (isForkPage(url)) void openUrl(url);
+    },
+    restart: () => void api.restartLauncher().catch(fail),
+    check: () => void checkUpdates(),
+  };
+
   const zipLogs = async () => {
     try {
       const path = await api.zipLogs();
@@ -249,6 +307,7 @@ export default function App() {
   };
 
   const props = view && choices && settings ? { view, choices, settings, set, change, locked } : null;
+  const updates: UpdateState | null = view ? { view, locked, installing, progress, results: [updateResults.launcher, updateResults.runtime].filter((r) => r !== undefined), actions: updateActions } : null;
   const bindingError = BINDING_ERROR.test(saveError) ? saveError : "";
 
   return (
@@ -279,7 +338,7 @@ export default function App() {
           ))}
           {locked && (
             <span className="tab-status">
-              {starting ? "Starting" : status.state === "building" ? "Building shaders: settings locked" : "Game running: settings locked"}
+              {starting ? "Starting" : updating ? "Updating: settings locked" : status.state === "building" ? "Building shaders: settings locked" : "Game running: settings locked"}
             </span>
           )}
         </nav>
@@ -312,6 +371,7 @@ export default function App() {
           <AnimatePresence mode="wait" initial={false}>
             <motion.div key={tab} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
               {props &&
+                updates &&
                 (tab === "Home" ? (
                   <Home
                     {...props}
@@ -321,6 +381,7 @@ export default function App() {
                     buildResult={buildResult}
                     recommendNote={recommendText}
                     browseError={browseError}
+                    updates={updates}
                     actions={{
                       start: () => void launch("game"),
                       build: () => void launch("build"),
@@ -340,7 +401,14 @@ export default function App() {
                 ) : tab === "Problems" ? (
                   <Problems {...props} goHome={() => setTab("Home")} />
                 ) : (
-                  <About view={props.view} />
+                  <About
+                    view={props.view}
+                    updates={updates}
+                    checking={checking}
+                    checkError={checkError}
+                    updateCheck={props.choices.updateCheck}
+                    setUpdateCheck={(on) => change({ ...props.choices, updateCheck: on })}
+                  />
                 ))}
             </motion.div>
           </AnimatePresence>
