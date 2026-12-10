@@ -530,7 +530,7 @@ fn install_build_in(app: &AppHandle, l: &Launcher, id: BuildId, copy_data: bool)
     }
     let _ = std::fs::remove_dir(&updates);
     result?;
-    Ok(format!("{} {} is installed in {}. Press Switch to start it.", id.label(), release.tag, target.display()))
+    Ok(zips::scrub(&format!("{} {} is installed in {}. Press Switch to start it.", id.label(), release.tag, target.display())))
 }
 
 /// Downloads and installs a build into its own folder beside this one; progress comes as `update`
