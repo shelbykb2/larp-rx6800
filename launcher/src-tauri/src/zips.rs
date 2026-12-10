@@ -82,11 +82,11 @@ fn find_in_data(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The files a logs zip holds: `logs\*.log`, options.ini, and every settings.ini and crashes.log
+/// The files a logs zip holds: `logs\*.log` (and a `.log.err` a closed launcher left), options.ini, and every settings.ini and crashes.log
 /// under `data\`.
 pub fn log_files(root: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(root.join("logs"))
-        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("log"))).collect())
+        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| { let n = n.to_ascii_lowercase(); n.ends_with(".log") || n.ends_with(".log.err") })).collect())
         .unwrap_or_default();
     files.sort();
     let options = ini::path(root, OPTIONS);

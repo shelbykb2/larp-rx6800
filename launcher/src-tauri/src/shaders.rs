@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub const PRELOAD_ENV: &str = "RX6800_PRELOAD";
 pub const PLAY_LOG: &str = "play.log";
+pub const PLAY_LOG_ERR: &str = "play.log.err";
 pub const BUILD_LOG: &str = "shader-build.log";
 /// Not a `.log`, so a logs zip made during a build does not pick it up twice.
 pub const ASIDE: &str = "play.log.before-shader-build";
