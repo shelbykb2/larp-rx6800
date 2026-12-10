@@ -15,6 +15,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod preload;
 mod run;
 mod shader;
 mod subrender;
@@ -127,6 +128,15 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
+        /// Translate the shaders and make the pipelines the lists of
+        /// earlier runs name, as a start does while the title is held, and
+        /// exit, without starting the title (also `RX6800_PRELOAD=1`; it
+        /// stands before --execute). Progress on stdout as `preload:` lines.
+        #[arg(long)]
+        preload: bool,
+        /// With a preload: only the first N listed pipelines (a smoke test).
+        #[arg(long, value_name = "N")]
+        preload_limit: Option<usize>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -211,8 +221,13 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            preload,
+            preload_limit,
             title_args,
         } => {
+            if preload::wanted(preload) {
+                return preload::run(console, preload_limit);
+            }
             if execute {
                 advisor::check();
                 mods::load_mfg();

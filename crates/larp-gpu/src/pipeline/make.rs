@@ -189,7 +189,10 @@ impl Pending {
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || {
+        // A preload ([`preload`]) keeps none: what it leaves is the blob,
+        // queued for the writer by `super::blobs::pipeline` before this.
+        let preloading = PRELOADING.load(Ordering::Relaxed);
+        let keep = made.is_none() || (!preloading && (compute || drawn)) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -1172,46 +1175,7 @@ fn listed() {
     let _ = HELD_FROM.set(Instant::now());
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
-        let began = Instant::now();
-        let list = super::created::list();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
-        let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
-            if variant {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
-            }
-        }
-        tracing::info!(
-            listed = list.len(),
-            queued,
-            quad_mask_variants = variants,
-            their_target_sets = target_sets.len(),
-            without_a_stored_shader = without_shader,
-            ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
-        );
+        queue_listed(None);
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1219,6 +1183,124 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// The body of [`listed`]: queues the pipelines of the list, the first
+/// `limit` of them if given, each with its quad mask variant where it has
+/// one. How many it queued with their shaders stored.
+fn queue_listed(limit: Option<usize>) -> u64 {
+    let began = Instant::now();
+    let mut list = super::created::list();
+    if let Some(limit) = limit {
+        list.truncate(limit);
+    }
+    let bytes = super::created::container_bytes();
+    let mut stored = super::created::ListedShaders::new(&bytes);
+    let with_variant = super::created::quads();
+    let target_sets: HashSet<String> = list
+        .iter()
+        .filter(|listed| with_variant.contains(&listed.key()))
+        .filter_map(|listed| Some(listed.graphics()?.target_set()))
+        .collect();
+    let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+    for listed in &list {
+        let shaders: Option<Vec<Arc<Shader>>> = listed
+            .shaders
+            .iter()
+            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .collect();
+        let Some(shaders) = shaders else {
+            without_shader += 1;
+            continue;
+        };
+        let graphics = listed.graphics();
+        let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+        let p = shared(Pending::new(shaders, graphics));
+        queue(&p);
+        queued += 1;
+        if variant {
+            queue(&shared(Pending::quad_of(&p)));
+            variants += 1;
+        }
+    }
+    tracing::info!(
+        listed = list.len(),
+        queued,
+        quad_mask_variants = variants,
+        their_target_sets = target_sets.len(),
+        without_a_stored_shader = without_shader,
+        ms = began.elapsed().as_millis() as u64,
+        "pipelines: those of the title's creations in earlier runs are queued"
+    );
+    queued
+}
+
+/// Set for the whole of a preload ([`preload`]): no pipeline is kept once
+/// made ([`Pending::make`]).
+static PRELOADING: AtomicBool = AtomicBool::new(false);
+
+/// How a preload ended ([`preload`]).
+pub enum Preloaded {
+    /// The lists of earlier runs are missing or name nothing with its
+    /// shaders stored.
+    Nothing,
+    /// Every listed pipeline was made: compiled by the host, or created
+    /// from its blob or passed over for it ([`Pending::make`]).
+    Done { compiled: u64, reused: u64 },
+}
+
+/// What a start does while the title is held at its menu, without the
+/// title: every pipeline the lists of earlier runs name (the first `limit`
+/// if given) is queued for the workers as [`listed`] queues them, and made
+/// as they make them, then every blob written is waited for. Nothing is
+/// kept: a graphics pipeline whose blob is on disk is passed over as at
+/// any start, and the rest are let go once made. `tell` is given the
+/// pipelines finished and queued about every 400 ms. The "pipelines:
+/// start-up time" line at the end.
+///
+/// The host device is made first, as the title's creation of it would:
+/// the workers' count (`worker_count`) and the translations' key read
+/// what it finds. Nothing of the title's is mapped or run.
+pub fn preload(limit: Option<usize>, mut tell: impl FnMut(u64, u64)) -> Result<Preloaded, String> {
+    if crate::host::host().is_none() {
+        return Err("no D3D12 device (the log has why)".into());
+    }
+    PRELOADING.store(true, Ordering::Relaxed);
+    let _ = HELD_FROM.set(Instant::now());
+    let queueing = std::thread::Builder::new()
+        .name("larp-pipelines-listed".into())
+        .spawn(move || queue_listed(limit))
+        .map_err(|e| format!("no thread to queue the listed pipelines: {e}"))?;
+    let told = |tell: &mut dyn FnMut(u64, u64)| {
+        let made = FINISHED.load(Ordering::Relaxed);
+        tell(made, made + WAITING.load(Ordering::Relaxed));
+    };
+    while !queueing.is_finished() {
+        told(&mut tell);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let queued = queueing.join().map_err(|_| "the thread that queues the listed pipelines panicked".to_owned())?;
+    // `queue` passes over one whose shader `LARP_SKIP_PIPELINES` names.
+    if queued == 0 || FINISHED.load(Ordering::Relaxed) + WAITING.load(Ordering::Relaxed) == 0 {
+        return Ok(Preloaded::Nothing);
+    }
+    while WAITING.load(Ordering::Relaxed) > 0 {
+        if WORKERS.load(Ordering::Relaxed) == 0 {
+            return Err("no pipeline worker started".into());
+        }
+        told(&mut tell);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    told(&mut tell);
+    if !super::blobs::wait_written() {
+        return Err("a pipeline's blob was not written (the log has why)".into());
+    }
+    say_start_up();
+    use super::blobs::{LOADED, MADE, PASSED_OVER};
+    Ok(Preloaded::Done {
+        compiled: MADE.load(Ordering::Relaxed),
+        reused: LOADED.load(Ordering::Relaxed) + PASSED_OVER.load(Ordering::Relaxed),
+    })
 }
 
 /// Whether [`listed`] has queued all it had.
