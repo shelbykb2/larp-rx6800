@@ -18,13 +18,7 @@ export type HomeActions = {
 };
 
 const BUILD_NOTE =
-  "Does the long first-start work ahead of time. It uses the graphics card fully for several minutes; worth doing after updating the build or the graphics driver.";
-
-function timeLeft(seconds: number) {
-  if (seconds < 60) return "under a minute left";
-  const minutes = Math.round(seconds / 60);
-  return minutes < 60 ? `about ${minutes} min left` : `about ${Math.floor(minutes / 60)} h ${minutes % 60} min left`;
-}
+  "Does the long first-start work ahead of time. It uses the graphics card fully for about a quarter of an hour; worth doing after updating the build or the graphics driver.";
 
 function BuildProgress({ progress }: { progress?: Progress }) {
   const share = progress && progress.total > 0 ? Math.min(1, progress.finished / progress.total) : 0;
@@ -42,7 +36,7 @@ function BuildProgress({ progress }: { progress?: Progress }) {
       </div>
       <p className="build-count">
         {progress
-          ? `${progress.finished.toLocaleString()} of ${progress.total.toLocaleString()}${progress.etaSeconds != null ? ` · ${timeLeft(progress.etaSeconds)}` : ""}`
+          ? `${progress.finished.toLocaleString()} of ${progress.total.toLocaleString()} · it moves in bursts, and pauses of a few minutes are normal`
           : "larp.exe is reading the list of shaders"}
       </p>
     </div>
