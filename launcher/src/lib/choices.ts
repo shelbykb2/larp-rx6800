@@ -78,8 +78,32 @@ export const KEYS: { id: string; label: string }[] = [
   { id: "LookRight", label: "Right stick right" },
 ];
 
+/** The keys larp uses while a package has no bindings.ini (larp-hle's `DEFAULT_BINDINGS`), shown then. */
+export const DEFAULT_KEYS: Record<string, string> = {
+  MoveUp: "W",
+  MoveDown: "S",
+  MoveLeft: "A",
+  MoveRight: "D",
+  RT: "Mouse1",
+  LT: "Mouse2",
+  A: "Shift, Enter",
+  B: "R, Backspace",
+  X: "Space",
+  Y: "F",
+  LB: "Tab",
+  RB: "Q",
+  LS: "Ctrl",
+  RS: "Mouse3",
+  Menu: "Esc",
+  View: "V",
+  DpadUp: "Up",
+  DpadDown: "Down",
+  DpadLeft: "Left",
+  DpadRight: "Right",
+};
+
 export const KEYS_NOTE =
-  "Each gamepad button and which keys press it. Several keys: separate with commas. Keys: letters, digits, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, Up, Down, Left, Right, Mouse1 to Mouse5. An empty box: larp's own key.";
+  "Each gamepad button and which keys press it. Record takes the next key or mouse button you press. Several keys: separate with commas. Keys: letters, digits, Space, Enter, Esc, Tab, Shift, Ctrl, Alt, Backspace, Up, Down, Left, Right, Mouse1 to Mouse5. An empty box: larp's own key.";
 export const KEYS_OFF_NOTE = 'The keys are used only with "Mouse and keyboard" on (above).';
 export const BINDINGS_ONLY = {
   label: "Only these keys (turn off the built-in extra keys)",
@@ -308,7 +332,7 @@ export function fromView(view: View): Choices {
   const bindingNames = Object.keys(view.bindings);
   for (const { id } of KEYS) {
     const name = bindingNames.find((n) => same(n, id));
-    keys[id] = name ? view.bindings[name].replace(/#.*$/, "").trim() : "";
+    keys[id] = name ? view.bindings[name].replace(/#.*$/, "").trim() : view.bindingsExist ? "" : (DEFAULT_KEYS[id] ?? "");
   }
 
   return {
@@ -347,11 +371,42 @@ export function fromView(view: View): Choices {
   };
 }
 
+const KEY_ALIASES: Record<string, string> = {
+  lmb: "Mouse1", "left click": "Mouse1", "left mouse": "Mouse1", "mouse left": "Mouse1",
+  rmb: "Mouse2", "right click": "Mouse2", "right mouse": "Mouse2", "mouse right": "Mouse2",
+  mmb: "Mouse3", "middle click": "Mouse3", "middle mouse": "Mouse3", "mouse middle": "Mouse3",
+  escape: "Esc", control: "Ctrl", return: "Enter", spacebar: "Space",
+};
+
+/** A key as the user wrote it, in bindings.ini's spelling where it is a known other spelling of one. */
+export function keyName(written: string): string {
+  const k = written.trim().replace(/\s+/g, " ").toLowerCase();
+  const button = /^(?:mouse|mb|mouse button|button) ?([1-5])$/.exec(k);
+  return button ? `Mouse${button[1]}` : (KEY_ALIASES[k] ?? written.trim());
+}
+
 const splitKeys = (text: string) =>
   text
     .split(",")
-    .map((k) => k.trim())
+    .map(keyName)
     .filter(Boolean);
+
+const CODE_KEYS: Record<string, string> = {
+  Space: "Space", Enter: "Enter", NumpadEnter: "Enter", Escape: "Esc", Tab: "Tab", Backspace: "Backspace",
+  ShiftLeft: "Shift", ShiftRight: "Shift", ControlLeft: "Ctrl", ControlRight: "Ctrl", AltLeft: "Alt", AltRight: "Alt",
+  ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+};
+
+/** bindings.ini's name of a pressed key (`KeyboardEvent.code`), or undefined where it has none. */
+export function keyOfCode(code: string): string | undefined {
+  const plain = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(code);
+  return plain ? (plain[1] ?? plain[2]) : CODE_KEYS[code];
+}
+
+/** bindings.ini's name of a pressed mouse button (`MouseEvent.button`). */
+export function keyOfButton(button: number): string | undefined {
+  return ["Mouse1", "Mouse3", "Mouse2", "Mouse4", "Mouse5"][button];
+}
 
 /** Each key box that holds something that is not a key, with the message to show next to it. */
 export function keyErrors(choices: Choices): Record<string, string> {
@@ -377,8 +432,8 @@ export function toSave(choices: Choices, view: View): Save {
   const fg = choices.framegen;
 
   const bindings: Record<string, string> = {};
-  const typed = KEYS.some(({ id }) => (choices.keys[id] ?? "").trim());
-  // No bindings.ini and nothing typed: larp keeps Darner's defaults; an empty file would unbind every key.
+  const typed = KEYS.some(({ id }) => splitKeys(choices.keys[id] ?? "").join(", ") !== (DEFAULT_KEYS[id] ?? ""));
+  // No bindings.ini and the keys as larp's defaults: nothing is written, larp keeps them itself.
   if (view.bindingsExist || typed) {
     const errors = keyErrors(choices);
     for (const { id } of KEYS) if (!errors[id]) bindings[id] = splitKeys(choices.keys[id] ?? "").join(", ");

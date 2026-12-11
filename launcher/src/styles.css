@@ -763,6 +763,24 @@ button:disabled {
   color: var(--fg-dim);
   padding-top: 7px;
 }
+.key-field {
+  display: flex;
+  gap: 6px;
+}
+.key-field .text-input {
+  flex: 1;
+  min-width: 0;
+}
+.key-record {
+  flex: none;
+  min-width: 64px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+.key-record.recording {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .key-error {
   display: block;
   font-size: 10px;

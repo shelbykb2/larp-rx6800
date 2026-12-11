@@ -1,6 +1,6 @@
 [package]
 name = "larp-launcher"
-version = "0.4.1"
+version = "0.4.2"
 description = "larp-rx6800 launcher"
 authors = ["tshado (Leila launcher)", "larp-rx6800 contributors"]
 license = "GPL-3.0-or-later"
