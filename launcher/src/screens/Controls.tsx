@@ -1,12 +1,54 @@
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import { Choice, Section, Toggle } from "../components/Controls";
-import { BINDINGS_ONLY, enabled, F10_NOTE, gameOwnsGraphics, keyErrors, KEYS, KEYS_NOTE, KEYS_OFF_NOTE } from "../lib/choices";
+import { BINDINGS_ONLY, enabled, F10_NOTE, gameOwnsGraphics, keyErrors, keyOfButton, keyOfCode, KEYS, KEYS_NOTE, KEYS_OFF_NOTE } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
 export function Controls({ view, choices, settings: s, set, change, locked, bindingError }: SettingsProps & { bindingError: string }) {
   const on = enabled(choices).keys;
   const errors = keyErrors(choices);
   const base = useId();
+  const [recording, setRecording] = useState<string | null>(null);
+  useEffect(() => {
+    if (!recording) return;
+    const take = (key: string | undefined) => {
+      setRecording(null);
+      if (key) change({ ...choices, keys: { ...choices.keys, [recording]: key } });
+    };
+    const stop = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      stop(e);
+      take(keyOfCode(e.code));
+    };
+    const onButton = (e: MouseEvent) => {
+      stop(e);
+      take(keyOfButton(e.button));
+    };
+    // The click that ends a recording would otherwise press whatever is under the pointer.
+    const swallow = (e: Event) => {
+      stop(e);
+      window.removeEventListener("click", swallow, true);
+      window.removeEventListener("auxclick", swallow, true);
+    };
+    const timeout = window.setTimeout(() => setRecording(null), 8000);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("mousedown", onButton, true);
+    window.addEventListener("contextmenu", stop, true);
+    window.addEventListener("click", swallow, true);
+    window.addEventListener("auxclick", swallow, true);
+    return () => {
+      window.clearTimeout(timeout);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("mousedown", onButton, true);
+      window.setTimeout(() => {
+        window.removeEventListener("contextmenu", stop, true);
+        window.removeEventListener("click", swallow, true);
+        window.removeEventListener("auxclick", swallow, true);
+      }, 300);
+    };
+  }, [recording, choices, change]);
   if (gameOwnsGraphics(view))
     return (
       <div className="page">
@@ -36,6 +78,7 @@ export function Controls({ view, choices, settings: s, set, change, locked, bind
               <div key={id} className="key-row">
                 <label htmlFor={input}>{label}</label>
                 <div>
+                  <div className="key-field">
                   <input
                     id={input}
                     className="text-input"
@@ -47,6 +90,16 @@ export function Controls({ view, choices, settings: s, set, change, locked, bind
                     aria-describedby={error ? `${input}-error` : undefined}
                     onChange={(e) => change({ ...choices, keys: { ...choices.keys, [id]: e.target.value } })}
                   />
+                  <button
+                    type="button"
+                    className={recording === id ? "secondary-button key-record recording" : "secondary-button key-record"}
+                    disabled={!on}
+                    aria-label={`Record a key for ${label}`}
+                    onClick={() => setRecording(id)}
+                  >
+                    {recording === id ? "Press…" : "Record"}
+                  </button>
+                  </div>
                   {error && (
                     <small id={`${input}-error`} className="key-error">
                       {error}
