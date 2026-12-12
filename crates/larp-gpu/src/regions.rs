@@ -492,6 +492,21 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
 }
 
+/// The parts of `[at, at + len)` that lie in taken buffers, each with its
+/// buffer's start and end, lowest first.
+pub(crate) fn taken_parts(at: usize, len: usize) -> Vec<((usize, usize), (usize, usize))> {
+    if !ANY_TAKEN.load(Acquire) {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len.max(1));
+    let mut parts: Vec<_> = meeting(&owned_map(), at, end)
+        .filter(|r| r.2 == Owner::Taken)
+        .map(|(s, e, _)| ((s.max(at), e.min(end)), (s, e)))
+        .collect();
+    parts.reverse();
+    parts
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.

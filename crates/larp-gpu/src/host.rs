@@ -11499,21 +11499,24 @@ impl HostList {
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
+    /// intervenes), keeping the copy alive until the list is reset. Whether
+    /// this ask was the first of the range.
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
         ask: Ask,
-    ) {
+    ) -> bool {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        let first = deferred.refreshed.insert(key);
+        if first {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
         }
+        first
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -11526,13 +11529,15 @@ impl HostList {
         address: usize,
         len: usize,
         ask: Ask,
-    ) {
+    ) -> bool {
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
-        if deferred.refreshed.insert(key) {
+        let first = deferred.refreshed.insert(key);
+        if first {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
+        first
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's

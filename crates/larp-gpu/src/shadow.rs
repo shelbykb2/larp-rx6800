@@ -821,6 +821,18 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
 #[cfg(feature = "diagnostics")]
 static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Whether the parts of a copy of title memory that lie in taken buffers
+/// come from those buffers' own copies on the card
+/// ([`Shadow::fill_taken`]): on unless `LARP_TAKEN_FILL=0`, which leaves
+/// them title memory's bytes as before.
+fn taken_fill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TAKEN_FILL").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`Shadow::fill_taken`]s recorded.
+static TAKEN_FILLS: AtomicU64 = AtomicU64::new(0);
+
 /// `[from, to)` without the ranges of `skip`, in order.
 pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -1958,6 +1970,7 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
+    #[track_caller]
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         // The layer's card buffer: only held.
@@ -1966,7 +1979,74 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
-        list.defer_refresh(self, address as usize, len as usize, ask);
+        if list.defer_refresh(self, address as usize, len as usize, ask) {
+            self.fill_taken(list, address, len, std::panic::Location::caller());
+        }
+    }
+
+    /// At a list's first ask for `len` bytes at `address` of a copy of title
+    /// memory: where taken buffers lie in the range (`crate::wcheap`), their
+    /// bytes are the GPU's and title memory's there are stale, so each such
+    /// part is copied on the card, where the list stands, from the taken
+    /// buffer's own copy into this one (as `crate::list` `copy_owned` copies
+    /// between copies). The copy from title memory leaves those parts out
+    /// ([`Shadow::copy`]). Nothing is declared written: the bytes are not
+    /// put back into title memory. `asker`: for the line that says the
+    /// first of them.
+    fn fill_taken(self: &Arc<Self>, list: &HostList, address: u64, len: u64, asker: &'static std::panic::Location<'static>) {
+        if len == 0 || !taken_fill() || !crate::regions::touches_taken(address as usize, len as usize) {
+            return;
+        }
+        let parts = crate::regions::taken_parts(address as usize, len as usize);
+        let mut fills = Vec::new();
+        for ((a, b), (start, end)) in parts {
+            let Some(from) = find(start as u64, (end - start) as u64) else { continue };
+            if !from.owned() || !from.taken || from.left(a as u64) < (b - a) as u64 {
+                continue;
+            }
+            use windows::core::Interface;
+            if from.buffer.as_raw() == self.buffer.as_raw() {
+                continue;
+            }
+            from.owned_use(list, a as u64, (b - a) as u64, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, (b - a) as u64));
+            fills.push((from, a as u64, (b - a) as u64));
+        }
+        if fills.is_empty() {
+            return;
+        }
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        for (from, at, n) in &fills {
+            // SAFETY: an open list; the ranges lie in the live buffers
+            // (checked above), which the list keeps.
+            unsafe {
+                list.list.CopyBufferRegion(
+                    &self.buffer,
+                    self.gpu(*at) - self.buffer_gpu(),
+                    &from.buffer,
+                    from.gpu(*at) - from.buffer_gpu(),
+                    *n,
+                );
+            }
+        }
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        let nth = TAKEN_FILLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                at = format_args!("{address:#x}"),
+                len,
+                asker = %asker,
+                copy = format_args!("{:#x}+{:#x}", self.start, self.len),
+                window = self.window,
+                card = self.card.is_some(),
+                buffers = fills.len(),
+                bytes = fills.iter().map(|f| f.2).sum::<u64>(),
+                nth,
+                frame = crate::frame::current(),
+                "host copy: buffers the GPU owns lie in a range asked of a copy of title memory; their parts are copied \
+                 on the card from their own copies (LARP_TAKEN_FILL=0 leaves them title memory's; the first 16 said, \
+                 then each that doubles the count)"
+            );
+        }
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
@@ -2036,6 +2116,7 @@ impl Shadow {
     /// guards or the write watch ([`Shadow::take_exact`]): a root view read
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
+    #[track_caller]
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         if self.owned {
@@ -2043,7 +2124,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
-        list.defer_exact(self, address as usize, len as usize, ask);
+        if list.defer_exact(self, address as usize, len as usize, ask) {
+            self.fill_taken(list, address, len, std::panic::Location::caller());
+        }
     }
 
     /// The host buffer's bytes and its creation flags: what every buffer
@@ -3195,9 +3278,22 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Where a taken buffer lies in it (`crate::wcheap`) title memory does
+    /// not hold the bytes: those parts are left out here and come from the
+    /// buffer's own copy on the card ([`Shadow::fill_taken`]).
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to && taken_fill() && crate::regions::touches_taken(from, to - from) {
+            let taken = crate::regions::taken_parts(from, to - from).into_iter().map(|p| p.0).collect();
+            return outside(from, to, taken).into_iter().map(|(a, b)| self.copy_plain(a, b)).sum();
+        }
+        self.copy_plain(from, to)
+    }
+
+    /// [`Shadow::copy`] of `[from, to)`, inside the buffer.
+    fn copy_plain(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
         #[cfg(feature = "diagnostics")]
         if from < to {
             crate::regions::read(from, to);
