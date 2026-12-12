@@ -10452,6 +10452,7 @@ impl Host {
                 plain = p.pNext;
             }
         }
+        text.push_str(&crate::draw::last_lookups());
         text
     }
 

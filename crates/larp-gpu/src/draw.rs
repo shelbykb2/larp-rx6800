@@ -6823,6 +6823,9 @@ impl State {
             why("prepare failed");
             return false;
         }
+        if kind == DISPATCH && p.stages.first().is_some_and(|stage| lookups_noted(stage.shader.hash.as_str())) {
+            self.note_lookups(p, arguments);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6884,6 +6887,116 @@ impl State {
             tally::add(tally::DRAWN);
         }
         true
+    }
+
+    /// For an indirect dispatch of a program of `LARP_NOTE_LOOKUPS`, after
+    /// its bind: what each of the first entries of its tables holds (the
+    /// title's view, the staged host slot, and the host copy the view was
+    /// resolved to with its range of card addresses), said when it differs
+    /// from the dispatch before (the first 24 times) and kept for a device
+    /// removal's record ([`last_lookups`]), where a fault's address is
+    /// compared with the ranges. The record's group counts are title
+    /// memory's, not the card's where the card wrote the record.
+    fn note_lookups(&self, p: &HostPipeline, arguments: u64) {
+        use std::fmt::Write;
+        const ENTRIES: u32 = 12;
+        let Some(stage) = p.stages.first() else { return };
+        let mut text = String::new();
+        for u in &stage.translated().host.user_data {
+            if u.root != RootType::Table {
+                continue;
+            }
+            let Some(Root::Table(handle)) = self.roots_ref(true).get(usize::from(u.slot)) else { continue };
+            let heap = self.heap_of(*handle);
+            let Some(first) = heap.and_then(|h| h.index(*handle)) else {
+                let _ = write!(text, " | table u{} at {handle:#x} outside the bound heaps", u.index);
+                continue;
+            };
+            // The words the stage reads its views by, as the bind just left
+            // them: the stage's own list, else the table's.
+            let placed = self.scratch.starts.iter().find(|p| p.slot == u.slot);
+            let (words, of): (&[u32], &str) = match placed.map(|p| (p.source, p.len)) {
+                Some((Source::Own(start), len)) => (self.scratch.words.get(start..start + len).unwrap_or(&[]), "the stage's own list"),
+                Some((Source::Table(at), _)) => (&self.built_ref(true, at).words, "the table's list"),
+                None => match self.table_slots[1].get(usize::from(u.slot)).filter(|t| t.built.made) {
+                    Some(t) => (&t.built.words, "the table's list, not placed by the last bind"),
+                    None => (&[], "no list"),
+                },
+            };
+            let _ = write!(text, " | table u{} from title slot {first} ({of}, {} words):", u.index, words.len());
+            for i in 0..ENTRIES {
+                let Some(entry) = heap.and_then(|h| h.handle(first + i)) else {
+                    let _ = write!(text, " [{i}] past the heap");
+                    break;
+                };
+                let record = crate::descriptor::staged_record(entry);
+                let what = match crate::descriptor::view(entry) {
+                    None => "no view".to_owned(),
+                    Some(View::Constant(at, len)) => format!("constants {at:#x}+{len:#x}"),
+                    Some(View::Shader(r, _)) => {
+                        format!("view of resource {r:#x} {:?}", crate::resource::buffer_bytes(r as This))
+                    }
+                    Some(View::Unordered(r, _, _)) => {
+                        format!("writable view of resource {r:#x} {:?}", crate::resource::buffer_bytes(r as This))
+                    }
+                    Some(View::Placed(unordered, resource, _)) => format!(
+                        "{}view of placed memory (dimension {}) at {:x?}",
+                        if unordered { "writable " } else { "" },
+                        resource[0],
+                        record.as_ref().and_then(|r| crate::descriptor::placed_address(r.i, r.generation))
+                    ),
+                    Some(View::Sampler(_) | View::ConsoleSampler(_)) => "sampler".to_owned(),
+                };
+                let word = words.get(i as usize).copied();
+                let staged = match record.as_ref().and_then(|r| crate::descriptor::stage::find(r, &self.live)) {
+                    None => "not staged now".to_owned(),
+                    Some(taken) => {
+                        let differs = if word.is_some_and(|w| w != taken.index()) { " DIFFERS FROM THE WORD" } else { "" };
+                        match taken.answer() {
+                            Some(((copy, at, len), _, _)) => format!(
+                                "staged now at host slot {:#x}{differs}, copy on the card {:#x}+{len:#x} (buffer at {:#x}, {:#x} left)",
+                                taken.index(),
+                                copy.gpu(at),
+                                copy.buffer_gpu(),
+                                copy.left(at)
+                            ),
+                            None => format!("staged now at host slot {:#x}{differs}, no copy resolved", taken.index()),
+                        }
+                    }
+                };
+                let _ = write!(text, " [{i}] word {word:x?}: {what}; {staged}");
+            }
+        }
+        let mut record = [0u8; 12];
+        let read = crate::host::read_title(arguments as *const u8, &mut record);
+        let record: [u32; 3] = std::array::from_fn(|d| {
+            if read { u32::from_le_bytes([record[4 * d], record[4 * d + 1], record[4 * d + 2], record[4 * d + 3]]) } else { u32::MAX }
+        });
+        let frame = crate::frame::current();
+        let mut l = LOOKUPS.lock().unwrap_or_else(|e| e.into_inner());
+        l.frame = frame;
+        l.record = record;
+        if l.changes != 0 && l.last == text {
+            l.same += 1;
+            return;
+        }
+        l.changes += 1;
+        let line = format!(
+            "change {} in frame {frame} (submissions started and finished: {:?}) after {} dispatches the same, record \
+             {record:?} at {arguments:#x}:{text}",
+            l.changes,
+            crate::host::submissions(),
+            l.same
+        );
+        if l.changes <= 24 {
+            tracing::info!(program = %stage.shader.hash, "noted lookups (LARP_NOTE_LOOKUPS; the first 24 changes said): {line}");
+        }
+        if l.kept.len() == 8 {
+            l.kept.pop_front();
+        }
+        l.kept.push_back(line);
+        l.same = 0;
+        l.last = text;
     }
 }
 
@@ -6960,6 +7073,61 @@ fn split_report(frames: f64) {
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
+}
+
+/// Whether `hash` names a compute program of `LARP_NOTE_LOOKUPS` (hashes of
+/// 16 hex digits, commas): its indirect dispatches say what the entries of
+/// its tables hold ([`State::note_lookups`]). For a page fault in a program
+/// that reaches its views through its tables' lists.
+fn lookups_noted(hash: &str) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        std::env::var("LARP_NOTE_LOOKUPS")
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    });
+    named.iter().any(|h| h == hash)
+}
+
+/// What [`State::note_lookups`] said last and kept: the text the dispatches
+/// were last compared by, the changes so far, the dispatches since the last
+/// change, the last dispatch's frame and record, and the last changes'
+/// lines, for [`last_lookups`].
+struct Lookups {
+    last: String,
+    changes: u64,
+    same: u64,
+    frame: u64,
+    record: [u32; 3],
+    kept: std::collections::VecDeque<String>,
+}
+
+static LOOKUPS: std::sync::Mutex<Lookups> = std::sync::Mutex::new(Lookups {
+    last: String::new(),
+    changes: 0,
+    same: 0,
+    frame: 0,
+    record: [0; 3],
+    kept: std::collections::VecDeque::new(),
+});
+
+/// For a device removal's record: the last changes [`State::note_lookups`]
+/// saw and the last dispatch it saw, empty if it saw none.
+pub(crate) fn last_lookups() -> String {
+    let l = LOOKUPS.lock().unwrap_or_else(|e| e.into_inner());
+    if l.changes == 0 {
+        return String::new();
+    }
+    let mut text = format!(
+        "; noted lookups (LARP_NOTE_LOOKUPS): {} changes, the last dispatch in frame {} with record {:?} in title \
+         memory, {} dispatches since the last change",
+        l.changes, l.frame, l.record, l.same
+    );
+    for line in &l.kept {
+        text.push_str("; ");
+        text.push_str(line);
+    }
+    text
 }
 
 /// Where a compute pipeline's program takes the number of its first thread
