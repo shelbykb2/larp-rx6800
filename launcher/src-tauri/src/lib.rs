@@ -64,6 +64,8 @@ struct View {
     settings: Map,
     bindings: Map,
     bindings_exist: bool,
+    /// bin\launch.ps1's LARP_PRESENT_SIZE; `None` when the launcher cannot change it there.
+    present_size: Option<String>,
     card: Option<system::Card>,
     cpu: String,
     ram_gb: u32,
@@ -94,6 +96,9 @@ struct Save {
     options: Map,
     settings: Map,
     bindings: Map,
+    /// bin\launch.ps1's LARP_PRESENT_SIZE; `None` leaves the script alone.
+    #[serde(default)]
+    present_size: Option<String>,
 }
 
 /// `LARP_LAUNCHER_ROOT`, else the nearest folder at or above the exe's with `bin\launch.ps1`,
@@ -139,6 +144,7 @@ fn view(l: &Launcher) -> View {
         settings: ini::read_settings(root),
         bindings: ini::read_bindings(root),
         bindings_exist: ini::path(root, ini::BINDINGS).is_file(),
+        present_size: ini::read_present_size(root),
         card: specs.card.clone(),
         cpu: specs.cpu.clone(),
         ram_gb: specs.ram_gb,
@@ -178,7 +184,7 @@ fn write_save(root: &Path, save: &Save, build: Option<BuildId>) -> Result<(), St
         return Err(format!("The console is x or s, not {:?}.", save.console));
     }
     if build == Some(BuildId::LarpCity) {
-        if !save.settings.is_empty() || !save.bindings.is_empty() {
+        if !save.settings.is_empty() || !save.bindings.is_empty() || save.present_size.is_some() {
             return Err("LarpCity's graphics and keys are set in the game (F10); the launcher does not write them.".into());
         }
         ini::check_larpcity_options(&save.options)?;
@@ -186,9 +192,13 @@ fn write_save(root: &Path, save: &Save, build: Option<BuildId>) -> Result<(), St
     ini::check_values(ini::OPTIONS, &save.options, &[';', '#'])?;
     ini::check_values("settings.ini", &save.settings, &[';'])?;
     ini::check_bindings(&save.bindings)?;
+    let launch = save.present_size.as_deref().map(|v| ini::plan_present_size(root, v)).transpose()?.flatten();
     ini::write_options(root, &save.options)?;
     ini::write_settings(root, &save.settings)?;
     ini::write_bindings(root, &save.bindings)?;
+    if let Some(f) = &launch {
+        ini::write_launch(root, f)?;
+    }
     ini::write_launcher(root, &save.console, save.intro, save.update_check)
 }
 
@@ -670,7 +680,7 @@ mod tests {
 
     fn save_of(options: &[(&str, &str)], bindings: &[(&str, &str)]) -> Save {
         let map = |p: &[(&str, &str)]| p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Save { console: "s".into(), intro: false, update_check: true, options: map(options), settings: Map::new(), bindings: map(bindings) }
+        Save { console: "s".into(), intro: false, update_check: true, options: map(options), settings: Map::new(), bindings: map(bindings), present_size: None }
     }
 
     #[test]
@@ -681,6 +691,24 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         write_save(&root, &save_of(&[("frame_rate", "60")], &[("MoveUp", "W")]), None).unwrap();
         assert_eq!(ini::read_launcher(&root), Some(("s".into(), false)));
+        assert_eq!(ini::read_options(&root).get("frame_rate").map(String::as_str), Some("60"));
+    }
+
+    #[test]
+    fn a_present_size_the_script_cannot_take_writes_nothing() {
+        let root = temp_root("save-present");
+        let script = ini::path(&root, ini::LAUNCH);
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "if ($x) { $env:LARP_PRESENT_SIZE = 'game' }\r\n").unwrap();
+        let mut save = save_of(&[("frame_rate", "60")], &[]);
+        save.present_size = Some("largest".into());
+        assert!(write_save(&root, &save, Some(BuildId::Rx6800)).is_err());
+        assert!(!root.join(ini::OPTIONS).exists() && !root.join(ini::LAUNCHER).exists());
+
+        std::fs::write(&script, "Get-ChildItem env:LARP_* | Remove-Item\r\n").unwrap();
+        save.present_size = Some("game".into());
+        write_save(&root, &save, Some(BuildId::Rx6800)).unwrap();
+        assert_eq!(ini::read_present_size(&root).as_deref(), Some("game"));
         assert_eq!(ini::read_options(&root).get("frame_rate").map(String::as_str), Some("60"));
     }
 

@@ -1,9 +1,9 @@
-import { Cpu, Download, FileArchive, FolderOpen, FolderSearch, Play, Square, Upload, Wand2 } from "lucide-react";
+import { Cpu, Download, FileArchive, FolderOpen, FolderSearch, Gauge, Play, Square, Upload, Wand2 } from "lucide-react";
 import { Choice, Section, Toggle } from "../components/Controls";
 import { GlowCard } from "../components/GlowCard";
 import { UpdateBanner, type UpdateState } from "../components/Updates";
 import { BUILDS, type Progress, type Status } from "../lib/api";
-import { CITY_RECOMMEND_NOTE, F10_NOTE, gameOwnsGraphics, noMeshShaders, RECOMMEND_NOTE, summary } from "../lib/choices";
+import { CITY_RECOMMEND_NOTE, F10_NOTE, gameOwnsGraphics, noMeshShaders, RECOMMEND_NOTE, rx9000Intro, summary } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
 export type HomeActions = {
@@ -12,6 +12,7 @@ export type HomeActions = {
   stop: () => void;
   browse: () => void;
   recommend: () => void;
+  rx9000: () => void;
   exportSettings: () => void;
   importSettings: () => void;
   openLogs: () => void;
@@ -56,6 +57,7 @@ export function Home({
   canBuild,
   buildResult,
   recommendNote,
+  rx9000Note,
   browseError,
   actions,
   updates,
@@ -66,6 +68,7 @@ export function Home({
   canBuild: boolean | null | undefined;
   buildResult: Status | null;
   recommendNote: string;
+  rx9000Note: string;
   browseError: string;
   actions: HomeActions;
   updates: UpdateState;
@@ -203,6 +206,16 @@ export function Home({
               {recommendNote || (city ? CITY_RECOMMEND_NOTE : RECOMMEND_NOTE)}
             </p>
           </div>
+          {!city && (
+            <div className="recommend">
+              <button type="button" className="secondary-button" onClick={actions.rx9000}>
+                <Gauge size={14} aria-hidden="true" /> Use the RX 9000 preset
+              </button>
+              <p className={rx9000Note ? "recommend-note done" : "recommend-note"} role="status">
+                {rx9000Note || rx9000Intro(view)}
+              </p>
+            </div>
+          )}
           <Choice setting={s.console} value={choices.console} onChange={(v) => set("console", v)} />
           <Toggle label="Play the intro video" hint="The game's opening video at each start." checked={choices.intro} onChange={(v) => change({ ...choices, intro: v })} />
           {city ? (

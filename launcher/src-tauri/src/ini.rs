@@ -339,6 +339,117 @@ pub fn read_build(root: &Path) -> String {
     first_line(&root.join("BUILD.txt")).unwrap_or_default()
 }
 
+/// The package's start script; the launcher changes only its `LARP_PRESENT_SIZE` line.
+pub const LAUNCH: &str = "bin/launch.ps1";
+const PRESENT_SIZE: &str = "$env:LARP_PRESENT_SIZE";
+const PRESENT_SIZES: [&str; 2] = ["largest", "game"];
+
+fn mentions_present_size(line: &str) -> bool {
+    let t = line.trim_start();
+    !t.starts_with('#') && t.to_ascii_lowercase().contains("larp_present_size")
+}
+
+/// `$env:LARP_PRESENT_SIZE = 'value'` alone on its line, as larp-rx6800's own install has it.
+fn present_size_of(line: &str) -> Option<String> {
+    let t = line.trim();
+    let rest = t.get(..PRESENT_SIZE.len()).filter(|head| head.eq_ignore_ascii_case(PRESENT_SIZE)).and(t.get(PRESENT_SIZE.len()..))?;
+    let quoted = rest.trim_start().strip_prefix('=')?.trim();
+    let value = quoted.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).or_else(|| quoted.strip_prefix('"').and_then(|v| v.strip_suffix('"')))?;
+    is_name(value, |c| c.is_ascii_alphanumeric()).then(|| value.to_ascii_lowercase())
+}
+
+/// The script clears every inherited `LARP_*` variable; a line set before that would be lost.
+fn clears_larp_switches(line: &str) -> bool {
+    let t = line.trim_start().to_ascii_lowercase();
+    !t.starts_with('#') && t.contains("env:larp_*") && t.contains("remove-item")
+}
+
+/// `LARP_PRESENT_SIZE` as launch.ps1 sets it: `largest` (larp's default) without a line, `None` when
+/// the launcher cannot change it (no such script, a line it does not understand, or no line that
+/// clears the inherited switches to put a new line after).
+pub fn parse_present_size(lines: &[String]) -> Option<String> {
+    let mut mentions = lines.iter().filter(|l| mentions_present_size(l));
+    match (mentions.next(), mentions.next()) {
+        (None, _) => lines.iter().any(|l| clears_larp_switches(l)).then(|| PRESENT_SIZES[0].to_string()),
+        (Some(line), None) => present_size_of(line),
+        _ => None,
+    }
+}
+
+/// Sets the line, or puts one right after the line that clears the inherited switches. Returns
+/// whether anything changed: a value equal to the script's leaves the file alone.
+pub fn set_present_size(lines: &mut Vec<String>, value: &str) -> Result<bool, String> {
+    let now = parse_present_size(lines).ok_or("bin\\launch.ps1 sets LARP_PRESENT_SIZE in a way the launcher does not change; change it there by hand.")?;
+    if now == value {
+        return Ok(false);
+    }
+    if !PRESENT_SIZES.contains(&value) {
+        return Err(format!("LARP_PRESENT_SIZE is largest or game, not {value:?}."));
+    }
+    let set = format!("{PRESENT_SIZE} = '{value}'");
+    match lines.iter().position(|l| mentions_present_size(l)) {
+        Some(at) => {
+            let indent = &lines[at][..lines[at].len() - lines[at].trim_start().len()];
+            lines[at] = format!("{indent}{set}");
+        }
+        None => {
+            let at = lines.iter().position(|l| clears_larp_switches(l)).ok_or("bin\\launch.ps1 does not clear the LARP_ switches.")?;
+            lines.insert(at + 1, set);
+        }
+    }
+    Ok(true)
+}
+
+/// launch.ps1's bytes, or `None` when it is missing or not UTF-8 (rewriting it as UTF-8 would change
+/// what Windows PowerShell reads).
+fn load_launch(root: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path(root, LAUNCH)).ok()?;
+    std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes)).is_ok().then_some(bytes)
+}
+
+fn launch_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)).unwrap_or_default()
+}
+
+pub fn read_present_size(root: &Path) -> Option<String> {
+    let lines: Vec<String> = launch_text(&load_launch(root)?).lines().map(str::to_string).collect();
+    parse_present_size(&lines)
+}
+
+/// The launch.ps1 to write for `value`, or `None` when it already sets that; nothing is written
+/// here, so a save can check every file before it changes any. Every other byte stays as it was,
+/// line endings included (larp-amd ships the script with LF, and with CRLF in places).
+pub fn plan_present_size(root: &Path, value: &str) -> Result<Option<Vec<u8>>, String> {
+    let bytes = load_launch(root).ok_or("bin\\launch.ps1 is missing or not UTF-8 text.")?;
+    let text = launch_text(&bytes);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let before = lines.clone();
+    if !set_present_size(&mut lines, value)? {
+        return Ok(None);
+    }
+    let mut parts: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let at = before.iter().zip(&lines).position(|(a, b)| a != b).unwrap_or(before.len());
+    let eol = |part: &str| if part.ends_with("\r\n") { "\r\n" } else if part.ends_with('\n') { "\n" } else { "" };
+    if lines.len() == before.len() {
+        let end = eol(&parts[at]);
+        parts[at] = format!("{}{end}", lines[at]);
+    } else {
+        let mut end = eol(&parts[at - 1]);
+        if end.is_empty() {
+            end = "\r\n";
+            parts[at - 1].push_str(end);
+        }
+        parts.insert(at, format!("{}{end}", lines[at]));
+    }
+    let bom = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { "\u{feff}" } else { "" };
+    Ok(Some(format!("{bom}{}", parts.concat()).into_bytes()))
+}
+
+pub fn write_launch(root: &Path, script: &[u8]) -> Result<(), String> {
+    let file = path(root, LAUNCH);
+    std::fs::write(&file, script).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -514,6 +625,101 @@ pub mod tests {
             std::fs::read_to_string(path(&root, OPTIONS)).unwrap(),
             "; What series-x.cmd and series-s.cmd start the game with\r\n\r\n; Frames a second\r\nframe_rate = 40\r\n\r\n; budget\r\nstream_budget = 3000\r\nmy_note = kept\r\n"
         );
+    }
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|l| l.to_string()).collect()
+    }
+
+    const CLEAR: &str = "Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item \"env:$($_.Name)\" }";
+
+    #[test]
+    fn present_size_goes_after_the_clearing_line_only_when_it_changes() {
+        let mut script = lines(&["# LARP_PRESENT_SIZE is not set here", CLEAR, "$env:LARP_CACHE_DIR = 'c'"]);
+        assert_eq!(parse_present_size(&script).as_deref(), Some("largest"));
+        assert_eq!(set_present_size(&mut script, "largest"), Ok(false));
+        assert_eq!(set_present_size(&mut script, "game"), Ok(true));
+        assert_eq!(script, lines(&["# LARP_PRESENT_SIZE is not set here", CLEAR, "$env:LARP_PRESENT_SIZE = 'game'", "$env:LARP_CACHE_DIR = 'c'"]));
+        assert_eq!(parse_present_size(&script).as_deref(), Some("game"));
+        assert_eq!(set_present_size(&mut script, "game"), Ok(false));
+        assert_eq!(set_present_size(&mut script, "largest"), Ok(true));
+        assert_eq!(script[2], "$env:LARP_PRESENT_SIZE = 'largest'");
+        assert!(set_present_size(&mut script, "4k").is_err());
+    }
+
+    #[test]
+    fn a_hand_set_present_size_is_changed_in_place() {
+        let mut script = lines(&[CLEAR, "$env:LARP_RT_WHOLE = '1'", "  $Env:larp_present_size = \"GAME\"", "$env:LARP_TAKEN_FILL = '0'"]);
+        assert_eq!(parse_present_size(&script).as_deref(), Some("game"));
+        assert_eq!(set_present_size(&mut script, "game"), Ok(false));
+        assert_eq!(set_present_size(&mut script, "largest"), Ok(true));
+        assert_eq!(script, lines(&[CLEAR, "$env:LARP_RT_WHOLE = '1'", "  $env:LARP_PRESENT_SIZE = 'largest'", "$env:LARP_TAKEN_FILL = '0'"]));
+    }
+
+    #[test]
+    fn present_size_set_some_other_way_is_left_alone() {
+        for script in [
+            lines(&["$env:LARP_CACHE_DIR = 'c'"]),
+            lines(&[CLEAR, "if ($x) { $env:LARP_PRESENT_SIZE = 'game' }"]),
+            lines(&[CLEAR, "$env:LARP_PRESENT_SIZE = $opt['present']"]),
+            lines(&[CLEAR, "$env:LARP_PRESENT_SIZE = 'game'", "$env:LARP_PRESENT_SIZE = 'largest'"]),
+        ] {
+            assert_eq!(parse_present_size(&script), None, "{script:?}");
+            let mut copy = script.clone();
+            assert!(set_present_size(&mut copy, "game").is_err());
+            assert_eq!(copy, script);
+        }
+    }
+
+    #[test]
+    fn present_size_keeps_the_rest_of_launch_ps1() {
+        let root = temp_root("launch");
+        assert_eq!(read_present_size(&root), None);
+        assert!(plan_present_size(&root, "game").is_err());
+        let file = path(&root, LAUNCH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("\u{feff}param([switch]$Intro)\r\n{CLEAR}\r\n$env:LARP_CACHE_DIR = 'c'\r\n")).unwrap();
+        assert_eq!(read_present_size(&root).as_deref(), Some("largest"));
+        assert!(plan_present_size(&root, "largest").unwrap().is_none());
+        write_launch(&root, &plan_present_size(&root, "game").unwrap().unwrap()).unwrap();
+        assert_eq!(raw(&file), format!("\u{feff}param([switch]$Intro)\r\n{CLEAR}\r\n$env:LARP_PRESENT_SIZE = 'game'\r\n$env:LARP_CACHE_DIR = 'c'\r\n").as_bytes());
+        std::fs::write(&file, b"# caf\xe9\r\nGet-ChildItem env:LARP_* | Remove-Item\r\n").unwrap();
+        assert_eq!(read_present_size(&root), None);
+    }
+
+    #[test]
+    fn present_size_keeps_the_scripts_own_line_endings() {
+        let root = temp_root("launch-lf");
+        let file = path(&root, LAUNCH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("a\r\n{CLEAR}\n$env:LARP_RT_WHOLE = '1'\n")).unwrap();
+        write_launch(&root, &plan_present_size(&root, "game").unwrap().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("a\r\n{CLEAR}\n$env:LARP_PRESENT_SIZE = 'game'\n$env:LARP_RT_WHOLE = '1'\n"));
+        write_launch(&root, &plan_present_size(&root, "largest").unwrap().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("a\r\n{CLEAR}\n$env:LARP_PRESENT_SIZE = 'largest'\n$env:LARP_RT_WHOLE = '1'\n"));
+        std::fs::write(&file, CLEAR).unwrap();
+        write_launch(&root, &plan_present_size(&root, "game").unwrap().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{CLEAR}\r\n$env:LARP_PRESENT_SIZE = 'game'\r\n"));
+    }
+
+    #[test]
+    fn the_present_size_line_survives_the_clearing_in_powershell() {
+        let root = temp_root("launch-run");
+        let file = path(&root, LAUNCH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{CLEAR}\r\nif ([Environment]::GetEnvironmentVariable('LARP_' + 'PRESENT_SIZE') -ne 'game') {{ exit 3 }}\r\nexit 0\r\n")).unwrap();
+        let run = || {
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&file)
+                .env("LARP_PRESENT_SIZE", "game")
+                .status()
+                .unwrap()
+                .code()
+        };
+        assert_eq!(run(), Some(3), "an inherited LARP_PRESENT_SIZE is cleared");
+        write_launch(&root, &plan_present_size(&root, "game").unwrap().unwrap()).unwrap();
+        assert_eq!(run(), Some(0));
     }
 
     #[test]

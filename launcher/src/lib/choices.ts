@@ -12,6 +12,7 @@ export type SelectKey =
   | "console"
   | "language"
   | "resolution"
+  | "present"
   | "display"
   | "rate"
   | "upscaler"
@@ -122,6 +123,10 @@ const META: Record<SelectKey, { label: string; hint: string }> = {
     label: "Resolution",
     hint: "The size of the picture larp shows. Higher is sharper and slower. An ultrawide size fills a 21:9 or 32:9 monitor without black bars (with borderless fullscreen).",
   },
+  present: {
+    label: "Window picture size",
+    hint: "The size the window's picture and frame generation work at. Largest: the game's interface size, usually 3840x2160. At the resolution: the Resolution above, with the interface scaled down to it (faster). Kept in bin\\launch.ps1.",
+  },
   display: { label: "Display", hint: "Borderless fullscreen covers the whole monitor; Alt+Tab still works." },
   rate: { label: "Frame-rate cap", hint: "The most frames the game makes per second. Frame generation shows more pictures on top of these." },
   upscaler: { label: "Upscaler", hint: "Renders fewer pixels and fills in the rest: more frames per second. Frame generation needs FSR or DLSS here." },
@@ -151,7 +156,10 @@ const META: Record<SelectKey, { label: string; hint: string }> = {
     hint: 'For: crashes ("device removed"). On lets larp learn from a crash and name the cause in the log; costs no measurable fps.',
   },
   heap: { label: "AMD crash fix", hint: "Keep Auto. A change builds all shaders again." },
-  fsrVersion: { label: "FSR frame generation version", hint: "Only with FSR frame generation and the AMD swap chain." },
+  fsrVersion: {
+    label: "FSR frame generation version",
+    hint: "Only with FSR frame generation. Auto: 3.1 with AMD's swap chain (4.0 took an RX 9070 XT down there), else the newest the FidelityFX files in bin\\fsr offer. 4.0 needs FidelityFX files that offer it; without them the newest is used.",
+  },
   threads: {
     label: "Shader build threads",
     hint: "How many CPU threads build the shaders at the first start. For: a crash while the shaders are built (amdxc64 in the log): try Fewer.",
@@ -191,6 +199,7 @@ function baseChoices(vendor: Vendor): Record<SelectKey, Option[]> {
       o("3840x1600 (ultrawide 21:9)", "3840x1600"),
       o("5120x1440 (super ultrawide 32:9)", "5120x1440"),
     ],
+    present: [o("Largest (default)", "largest"), o("At the resolution (faster)", "game")],
     display: [o("Window", "off"), o("Borderless fullscreen", "on")],
     rate: [o("30 (the game's own)", "30"), o("40", "40"), o("60 (default)", "60")],
     upscaler: [o("FSR (AMD; works on every card)", "fsr"), o("DLSS (NVIDIA cards only)", "dlss"), o("The game's own (no frame generation)", "off")],
@@ -238,7 +247,7 @@ function baseChoices(vendor: Vendor): Record<SelectKey, Option[]> {
     taa: [o("Keep the game's own (default)", "keep"), o("Off while FSR, XeSS or DLSS upscales", "auto")],
     debug: [o("On (default)", "on"), o("Off", "off")],
     heap: [o("Auto (on for AMD cards)", "default"), o("On", "on"), o("Off", "off")],
-    fsrVersion: [o("Auto (3.1 with AMD's swap chain)", "default"), o("3.1", "3.1"), o("4.0 (RX 9000, untested)", "4.0")],
+    fsrVersion: [o("Auto (3.1 with AMD's swap chain, else the newest)", "default"), o("3.1", "3.1"), o("4.0 (only if the FidelityFX files offer it; untested)", "4.0")],
     threads: [o("Max (default; all of the CPU)", "max"), o("Fewer (3/4 of the CPU, at most 8 on AMD)", "default")],
     waves: [o("Auto", "default"), o("32", "32"), o("64", "64")],
     budget: [o("The game's (default)", "default"), o("5000 MB", "5000"), o("4000 MB", "4000"), o("3000 MB", "3000"), o("2000 MB", "2000")],
@@ -251,6 +260,9 @@ const CITY_RATES = ["30", "40", "60"];
 const BUDGET = /^(default|[1-9][0-9]{0,6})$/;
 export const F10_NOTE =
   "LarpCity sets the upscaler, frame generation, low latency, the other graphics settings and the keys in the game: press F10 there. They are kept in its data folder, so this launcher leaves them alone.";
+
+/** LARP_PRESENT_SIZE is larp-rx6800's: larp-amd's and LarpCity's larp.exe do not read it. */
+export const setsPresentSize = (view: View) => view.buildId === "rx6800" && view.presentSize !== null;
 
 const vendorOf = (view: View): Vendor => view.card?.vendor ?? "Other";
 const ownUpscaler = (v: Vendor) => (v === "NVIDIA" ? "dlss" : "fsr");
@@ -341,6 +353,7 @@ export function fromView(view: View): Choices {
     updateCheck: view.updateCheck,
     language: canon("language", game.language !== undefined && game.language !== "" ? game.language : "default"),
     resolution: canon("resolution", set("resolution", "default")),
+    present: canon("present", view.presentSize ?? "largest"),
     display: canon("display", set("borderless", "off")),
     rate: canon("rate", set("frame_rate", "60")),
     upscaler: canon("upscaler", set("upscaler", ownUpscaler(vendor))),
@@ -483,7 +496,8 @@ export function toSave(choices: Choices, view: View): Save {
     language: choices.language,
   };
 
-  return { console, intro: choices.intro, updateCheck: choices.updateCheck, options, settings, bindings };
+  const present = setsPresentSize(view) ? { presentSize: choices.present } : {};
+  return { console, intro: choices.intro, updateCheck: choices.updateCheck, options, settings, bindings, ...present };
 }
 
 export type Changed = "upscaler" | "framegen" | "mouse" | "start";
@@ -581,6 +595,41 @@ export function recommendedNote(view: View, choices: Choices): string {
     s.upscaler,
     choices.upscaler,
   )} balanced, frame generation ${fgText}, ${labelOf(s.lowLatency, choices.lowLatency)}.`;
+}
+
+/** What the RX 9000 preset sets, and how the note names each. */
+const RX9000: { key: SelectKey; value: string; name: string }[] = [
+  { key: "upscaler", value: "fsr", name: "upscaler" },
+  { key: "framegen", value: "fsr2", name: "frame generation" },
+  { key: "fsrVersion", value: "default", name: "FSR frame generation version" },
+  { key: "present", value: "game", name: "window picture size" },
+];
+
+const rx9000Keys = (view: View) => RX9000.filter((p) => p.key !== "present" || setsPresentSize(view));
+
+const PICTURE_NOT_HERE = "only in a larp-rx6800 folder whose bin\\launch.ps1 the launcher can change";
+
+export function rx9000Intro(view: View): string {
+  const picture = setsPresentSize(view) ? ", and the window's picture at the resolution instead of 4K" : `. The window picture size is not set here: ${PICTURE_NOT_HERE}`;
+  return `For an AMD Radeon RX 9070, 9070 XT or 9060 XT: FSR upscaling (FSR 4 on these cards), FSR 2x frame generation, FSR frame generation version Auto${picture}. Everything else stays as it is.`;
+}
+
+/** The RX 9000 preset: only its own settings change. */
+export function rx9000(view: View, choices: Choices): Choices {
+  const next = { ...choices };
+  for (const p of rx9000Keys(view)) next[p.key] = p.value;
+  return next;
+}
+
+/** What `rx9000` changed, in words. */
+export function rx9000Note(view: View, before: Choices): string {
+  const s = settingsFor(view, before);
+  const short = (key: SelectKey, value: string) => labelOf(s[key], value).replace(/ \(.*\)$/, "");
+  const parts = rx9000Keys(view).map(({ key, value, name }) =>
+    before[key] === value ? `${name}: ${short(key, value)} (already)` : `${name}: ${short(key, value)} (was ${short(key, before[key])})`,
+  );
+  if (!setsPresentSize(view)) parts.push(`window picture size: not set (${PICTURE_NOT_HERE})`);
+  return `Set for an RX 9000 card: ${parts.join("; ")}. Nothing else changed.`;
 }
 
 /** RX 5000 (RDNA 1) and older cards have no mesh shaders: the game draws no world on them (larp-amd issue 207). */

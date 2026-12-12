@@ -9,7 +9,7 @@ import { Dialog } from "./components/Dialog";
 import { TitleBar } from "./components/TitleBar";
 import type { UpdateResult, UpdateState } from "./components/Updates";
 import { api, BuildId, isProjectPage, onStatus, onUpdate, Status, UpdateKind, UpdateProgress, View } from "./lib/api";
-import { Changed, Choices, fromView, recommended, recommendedNote, SelectKey, settingsFor, sync, toSave } from "./lib/choices";
+import { Changed, Choices, fromView, recommended, recommendedNote, rx9000, rx9000Note, SelectKey, settingsFor, sync, toSave } from "./lib/choices";
 import { About } from "./screens/About";
 import { Builds } from "./screens/Builds";
 import { Controls } from "./screens/Controls";
@@ -44,6 +44,7 @@ export default function App() {
   const [buildResult, setBuildResult] = useState<Status | null>(null);
   const [fgNote, setFgNote] = useState("");
   const [recommendText, setRecommendText] = useState("");
+  const [rx9000Text, setRx9000Text] = useState("");
   const [browseError, setBrowseError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
@@ -232,7 +233,16 @@ export default function App() {
     const c = recommended(view, choices);
     setFgNote("");
     setRecommendText(recommendedNote(view, c));
+    setRx9000Text("");
     change(c);
+  };
+
+  const applyRx9000 = () => {
+    if (!view || !choices) return;
+    setFgNote("");
+    setRecommendText("");
+    setRx9000Text(rx9000Note(view, choices));
+    change(rx9000(view, choices));
   };
 
   const exportSettings = async () => {
@@ -413,6 +423,7 @@ export default function App() {
                     canBuild={canBuild}
                     buildResult={buildResult}
                     recommendNote={recommendText}
+                    rx9000Note={rx9000Text}
                     browseError={browseError}
                     updates={updates}
                     actions={{
@@ -421,6 +432,7 @@ export default function App() {
                       stop: () => void api.stop().catch(fail),
                       browse: () => void browse(),
                       recommend,
+                      rx9000: applyRx9000,
                       exportSettings: () => void exportSettings(),
                       importSettings: () => void pickImport(),
                       openLogs,

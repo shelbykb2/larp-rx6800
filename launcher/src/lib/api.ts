@@ -32,6 +32,8 @@ export type View = {
   /** bindings.ini: keys as the file names them (MoveUp, RT, ...), values as written. */
   bindings: Record<string, string>;
   bindingsExist: boolean;
+  /** bin\launch.ps1's LARP_PRESENT_SIZE (largest without a line); null when the launcher cannot change it there. */
+  presentSize: string | null;
   card: Card | null;
   cpu: string;
   ramGb: number;
@@ -113,6 +115,8 @@ export type Save = {
   settings: Record<string, string>;
   /** An empty value removes the key's line. */
   bindings: Record<string, string>;
+  /** bin\launch.ps1's LARP_PRESENT_SIZE line; left out, the script is not touched. */
+  presentSize?: string;
 };
 
 export type Progress = { finished: number; total: number; etaSeconds: number | null };

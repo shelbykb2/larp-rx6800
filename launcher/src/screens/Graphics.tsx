@@ -1,5 +1,5 @@
 import { Choice, Section } from "../components/Controls";
-import { enabled, F10_NOTE, gameOwnsGraphics } from "../lib/choices";
+import { enabled, F10_NOTE, gameOwnsGraphics, setsPresentSize } from "../lib/choices";
 import type { SettingsProps } from "./props";
 
 export function Graphics({ view, choices, settings: s, set, locked, note }: SettingsProps & { note: string }) {
@@ -15,6 +15,7 @@ export function Graphics({ view, choices, settings: s, set, locked, note }: Sett
       <p className="page-intro">The same settings as F10 in the game: a change in either shows in the other.</p>
       <Section title="Screen">
         <Choice setting={s.resolution} value={choices.resolution} onChange={(v) => set("resolution", v)} />
+        {setsPresentSize(view) && <Choice setting={s.present} value={choices.present} onChange={(v) => set("present", v)} />}
         <Choice setting={s.display} value={choices.display} onChange={(v) => set("display", v)} />
         <Choice setting={s.rate} value={choices.rate} onChange={(v) => set("rate", v)} />
       </Section>

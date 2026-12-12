@@ -8,7 +8,7 @@ A window for the larp package: pick the game's folder, set the graphics, control
 
 Put `larp-launcher.exe` into the package's `bin\` folder (next to `larp.exe` and `launch.ps1`) and start it. It needs Microsoft's WebView2 runtime, which Windows 11 includes.
 
-It reads and writes `options.ini`, `bindings.ini`, `launcher.ini`, `game-dir.txt` and `data\7952987A\settings.ini` in the package folder, and starts the game through `bin\launch.ps1`. Changes save as you make them. `launcher.cmd` keeps working beside it. In a LarpCity folder it writes only `frame_rate` and `stream_budget` to `options.ini`, plus `launcher.ini` and `game-dir.txt` (see Builds).
+It reads and writes `options.ini`, `bindings.ini`, `launcher.ini`, `game-dir.txt` and `data\7952987A\settings.ini` in the package folder, and starts the game through `bin\launch.ps1`. In a larp-rx6800 folder it also sets the one `$env:LARP_PRESENT_SIZE` line in `bin\launch.ps1` (Graphics, Window picture size); it adds that line after the one that clears the `LARP_*` variables, and leaves a script that sets it some other way alone. Changes save as you make them. `launcher.cmd` keeps working beside it. In a LarpCity folder it writes only `frame_rate` and `stream_budget` to `options.ini`, plus `launcher.ini` and `game-dir.txt` (see Builds).
 
 ## Builds
 
